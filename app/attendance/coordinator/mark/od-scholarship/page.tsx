@@ -1,16 +1,12 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import { getAppSettings } from '@/lib/services/settingsService';
 import { isCoordinator } from '@/lib/services/coordinatorService';
-import {
-  getSessionsByDate,
-  getLocalDateString,
-  Session,
-} from '@/lib/services/sessionService';
+import { getSessionsByDate, Session } from '@/lib/services/sessionService';
 import {
   markAttendance,
   getSessionAttendance,
@@ -18,6 +14,9 @@ import {
   AttendanceRecord,
 } from '@/lib/services/attendanceService';
 import { getBaseCommittees, BaseCommittee } from '@/lib/services/committeeService';
+import { doc, getDoc } from 'firebase/firestore';
+import { db } from '@/lib/firebase/config';
+import { getYearCollectionName } from '@/lib/services/settingsService';
 
 export default function ODScholarshipMarkingPage() {
   const { user, loading: authLoading, signOut } = useAuth();
@@ -50,13 +49,23 @@ export default function ODScholarshipMarkingPage() {
   } | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  // Ref to the register number input so we can restore focus after each scan
+  const regnoInputRef = useRef<HTMLInputElement>(null);
+
+  // Return focus to the scan input (deferred so it runs after React re-renders)
+  const focusInput = () => {
+    setTimeout(() => {
+      regnoInputRef.current?.focus();
+    }, 0);
+  };
+
   // Get committee name by key from base committees
   const getCommitteeName = (key: string | undefined | null): string => {
     if (!key) return 'Unknown';
-    
+
     const committee = baseCommittees.find(c => c && c.key === key);
     if (committee) return committee.name || key;
-    
+
     // Fallback: Format key as name
     return key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' ');
   };
@@ -68,8 +77,14 @@ export default function ODScholarshipMarkingPage() {
       return;
     }
     loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [user?.uid, authLoading]);
+  }, [user, authLoading]);
+
+  // Focus the input whenever a session is opened for marking
+  useEffect(() => {
+    if (selectedSession) {
+      focusInput();
+    }
+  }, [selectedSession]);
 
   const loadData = async () => {
     try {
@@ -91,14 +106,12 @@ export default function ODScholarshipMarkingPage() {
         return;
       }
 
-      // Load base committees (cached 5 min)
+      // Load base committees
       const committees = await getBaseCommittees();
       setBaseCommittees(Array.isArray(committees) ? committees : []);
 
-      // Set default date to today in LOCAL time.
-      // (new Date().toISOString() is UTC, so in India it returns yesterday
-      // between 12:00 AM and 5:30 AM.)
-      const today = getLocalDateString();
+      // Set default date to today
+      const today = new Date().toISOString().split('T')[0];
       setSelectedDate(today);
       await loadSessionsForDate(today, settings.currentYear);
     } catch (error) {
@@ -151,34 +164,35 @@ export default function ODScholarshipMarkingPage() {
     if (!currentYear) return;
 
     try {
-      // Server-side category filter: only OD + Scholarship records are read
-      // (lab records of the same session are NOT read and thrown away).
-      const attendance = await getSessionAttendance(currentYear, session.sessionId, [
-        'od',
-        'scholarship',
-      ]);
-      setMarkedStudents(attendance);
+      const attendance = await getSessionAttendance(currentYear, session.sessionId);
+      // Filter by markedCategory for OD/Scholarship page
+      const filtered = attendance.filter((a) =>
+        a.markedCategory === 'od' || a.markedCategory === 'scholarship'
+      );
+      setMarkedStudents(filtered);
     } catch (error) {
       console.error('Failed to load attendance:', error);
+    } finally {
+      focusInput();
     }
   };
 
   const handleMarkAttendance = async (e: React.FormEvent) => {
     e.preventDefault();
 
+    // Guard against double submits (e.g. scanner sending Enter twice)
+    if (marking) return;
+
     if (!currentYear || !selectedSession || !user?.email) return;
     if (!regnoInput.trim()) {
       setError('Please enter a registration number');
+      focusInput();
       return;
     }
 
     if (!selectedDate) {
       setError('No date selected');
-      return;
-    }
-
-    if (selectedSession.status === 'cancelled') {
-      setError('This session is cancelled. Reactivate it before marking attendance.');
+      focusInput();
       return;
     }
 
@@ -187,10 +201,34 @@ export default function ODScholarshipMarkingPage() {
     setSuccessMessage(null);
 
     try {
-      // 'auto' = markAttendance reads the student ONCE, checks it exists and is
-      // approved, and picks the category itself:
-      //   scholarship student -> 'scholarship', everyone else -> 'od'.
-      // (The page used to read the student too, so every mark cost an extra read.)
+      // Get student's registered category first
+      const studentsCol = getYearCollectionName('students', currentYear);
+      const studentRef = doc(db, studentsCol, regnoInput.trim().toUpperCase());
+      const studentSnap = await getDoc(studentRef);
+
+      if (!studentSnap.exists()) {
+        setError('Student not found in database');
+        return;
+      }
+
+      const studentData = studentSnap.data();
+
+      if (studentData.status !== 'approved') {
+        setError('Student registration is not approved');
+        return;
+      }
+
+      // Determine the markedCategory based on student's registeredCategory
+      let markedCategory: 'od' | 'scholarship';
+
+      if (studentData.category === 'scholarship') {
+        markedCategory = 'scholarship';
+      } else {
+        // For 'normal' category students, mark as 'od'
+        markedCategory = 'od';
+      }
+
+      // Mark attendance with the appropriate category
       const result = await markAttendance(
         currentYear,
         selectedSession.sessionId,
@@ -198,7 +236,7 @@ export default function ODScholarshipMarkingPage() {
         selectedDate,
         selectedSession.sessionNumber,
         regnoInput.trim().toUpperCase(),
-        'auto',
+        markedCategory,
         user.email
       );
 
@@ -216,7 +254,7 @@ export default function ODScholarshipMarkingPage() {
           committee: getCommitteeName(result.record.registeredCommittee),
           category:
             result.record.markedCategory === 'scholarship'
-              ? 'SCHOLARSHIP' 
+              ? 'SCHOLARSHIP'
               : 'OD',
           time: timeString,
         });
@@ -233,6 +271,8 @@ export default function ODScholarshipMarkingPage() {
       setError('Failed to mark attendance. Please try again.');
     } finally {
       setMarking(false);
+      // Always return focus to the input so the next scan can start immediately
+      focusInput();
     }
   };
 
@@ -246,7 +286,10 @@ export default function ODScholarshipMarkingPage() {
     const confirmed = confirm(
       `Are you sure you want to delete attendance for ${studentName}?`
     );
-    if (!confirmed) return;
+    if (!confirmed) {
+      focusInput();
+      return;
+    }
 
     setDeletingId(attendanceId);
 
@@ -268,6 +311,7 @@ export default function ODScholarshipMarkingPage() {
       alert('Failed to delete attendance. Please try again.');
     } finally {
       setDeletingId(null);
+      focusInput();
     }
   };
 
@@ -293,7 +337,7 @@ export default function ODScholarshipMarkingPage() {
         <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
         <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px] animate-pulse"></div>
         <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px] animate-pulse"></div>
-        
+
         <div className="relative z-10 text-center">
           <div className="w-12 h-12 border-4 border-purple-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
           <p className="text-white">Loading...</p>
@@ -307,7 +351,7 @@ export default function ODScholarshipMarkingPage() {
       {/* Background System */}
       <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
       <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
-      
+
       {/* Animated Blobs */}
       <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px]"></div>
@@ -444,7 +488,7 @@ export default function ODScholarshipMarkingPage() {
                               Session {session.sessionNumber}: {session.name}
                             </p>
                             <p className="text-xs sm:text-sm text-white/60 mt-1">
-                              {session.status}
+                              {session.attendanceCount} students marked • {session.status}
                             </p>
                           </div>
                           <svg
@@ -521,7 +565,12 @@ export default function ODScholarshipMarkingPage() {
 
                 <form onSubmit={handleMarkAttendance} className="space-y-4">
                   <div>
+                    {/*
+                      readOnly (not disabled) while marking: a disabled input
+                      drops focus in the browser and never gets it back.
+                    */}
                     <input
+                      ref={regnoInputRef}
                       type="text"
                       value={regnoInput}
                       onChange={(e) => {
@@ -530,9 +579,12 @@ export default function ODScholarshipMarkingPage() {
                         setSuccessMessage(null);
                       }}
                       placeholder="Scan barcode or type register number..."
-                      disabled={marking}
+                      readOnly={marking}
                       autoFocus
-                      className="w-full bg-white/5 border-2 border-blue-500/60 rounded-2xl px-4 sm:px-6 py-3 sm:py-4 text-white text-base sm:text-lg placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 uppercase disabled:opacity-50"
+                      autoComplete="off"
+                      className={`w-full bg-white/5 border-2 border-blue-500/60 rounded-2xl px-4 sm:px-6 py-3 sm:py-4 text-white text-base sm:text-lg placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 uppercase ${
+                        marking ? 'opacity-50' : ''
+                      }`}
                     />
                   </div>
 
@@ -680,7 +732,7 @@ export default function ODScholarshipMarkingPage() {
                               })
                             : '';
 
-                          const uniqueKey = record.attendanceId 
+                          const uniqueKey = record.attendanceId
                             ? `od-${record.attendanceId}-${index}`
                             : `od-temp-${record.regno}-${index}`;
 
@@ -702,7 +754,7 @@ export default function ODScholarshipMarkingPage() {
                                 {getCommitteeName(record.registeredCommittee)}
                               </td>
                               <td className="py-3 px-3 sm:px-4">
-                                <span 
+                                <span
                                   className={`px-2 sm:px-3 py-1 text-[10px] sm:text-xs font-medium rounded-full border ${
                                     record.markedCategory === 'scholarship'
                                       ? 'bg-amber-500/20 text-amber-300 border-amber-400/30'
