@@ -18,7 +18,7 @@ import { getAllSessions, Session } from '@/lib/services/sessionService';
 import { getBaseCommittees, BaseCommittee } from '@/lib/services/committeeService';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
-import { doc, deleteDoc, collection, query, where, getDocs, updateDoc } from 'firebase/firestore';
+import { doc, deleteDoc, collection, query, where, getDocs, updateDoc, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
 
 export default function SuperAdminSearchPage() {
@@ -470,21 +470,27 @@ useEffect(() => {
   const handleSaveEdit = async () => {
     if (!editForm || !currentYear) return;
 
+    if (editForm.status === 'rejected' && !editForm.rejectionReason?.trim()) {
+      setError('Please enter a rejection reason.');
+      setTimeout(() => setError(null), 3000);
+      return;
+    }
+
     setSaving(true);
     try {
-      const firestore = await import('firebase/firestore');
-      const config = await import('@/lib/firebase/config');
-      
-      const database = config.db;
-      
-      if (!database) {
+      if (!db) {
         throw new Error('Firebase database not initialized');
       }
 
       const colName = getYearCollectionName('students', currentYear);
-      const studentRef = firestore.doc(database, colName, editForm.regno);
+      const studentRef = doc(db, colName, editForm.regno);
 
-      await firestore.updateDoc(studentRef, {
+      // Was the status changed in this edit?
+      const original = allStudents.find(s => s.regno === editForm.regno);
+      const newStatus = editForm.status || 'pending';
+      const statusChanged = original?.status !== newStatus;
+
+      const updateData: Record<string, any> = {
         name: editForm.name || '',
         email: editForm.email || '',
         phone: editForm.phone || '',
@@ -493,10 +499,33 @@ useEffect(() => {
         roomNumber: editForm.roomNumber || '',
         committee: editForm.committee || '',
         category: editForm.category || 'normal',
-      });
+        status: newStatus,
+        // Keep a rejection reason only while the student is rejected
+        rejectionReason: newStatus === 'rejected' ? (editForm.rejectionReason || '').trim() : '',
+      };
+
+      // Record who changed the status and when (same fields as the approve/reject flow)
+      if (statusChanged) {
+        if (newStatus === 'pending') {
+          updateData.reviewedBy = null;
+          updateData.reviewedAt = null;
+        } else {
+          updateData.reviewedBy = user?.email || user?.uid || null;
+          updateData.reviewedAt = serverTimestamp();
+        }
+      }
+
+      await updateDoc(studentRef, updateData);
+
+      // Mirror the change locally (use a client timestamp in place of serverTimestamp)
+      const updatedStudent: Student = {
+        ...editForm,
+        ...updateData,
+        ...(statusChanged && newStatus !== 'pending' ? { reviewedAt: Timestamp.now() } : {}),
+      } as Student;
 
       setAllStudents(prev =>
-        prev.map(s => s.regno === editForm.regno ? editForm : s)
+        prev.map(s => s.regno === editForm.regno ? updatedStudent : s)
       );
 
       setSuccess('✅ Student details updated successfully');
@@ -1062,7 +1091,7 @@ useEffect(() => {
                           <td className="px-4 py-4">
                             <span className={`px-3 py-1 text-xs font-medium rounded-full ${
                               student?.status === 'approved'
-                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30'
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
                                 : student?.status === 'pending'
                                 ? 'bg-yellow-500/20 text-yellow-300 border border-yellow-400/30'
                                 : 'bg-red-500/20 text-red-300 border border-red-400/30'
@@ -1230,6 +1259,12 @@ useEffect(() => {
                       </span>
                     </p>
                   </div>
+                  {selectedStudent.status === 'rejected' && selectedStudent.rejectionReason && (
+                    <div className="md:col-span-2">
+                      <label className="text-xs text-white/60 uppercase tracking-wider">Rejection Reason</label>
+                      <p className="text-red-200">{selectedStudent.rejectionReason}</p>
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="p-6 border-t border-white/10 flex gap-3 justify-end flex-wrap">
@@ -1358,6 +1393,43 @@ useEffect(() => {
                       <option value="scholarship">Scholarship</option>
                     </select>
                   </div>
+                  <div>
+                    <label className="block text-sm font-medium text-white mb-2">Status</label>
+                    <select
+                      value={editForm.status || 'pending'}
+                      onChange={(e) =>
+                        setEditForm({
+                          ...editForm,
+                          status: e.target.value as 'pending' | 'approved' | 'rejected',
+                        })
+                      }
+                      className={`w-full bg-white/5 border rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 transition-all [&>option]:bg-slate-800 [&>option]:text-white ${
+                        (editForm.status || 'pending') === 'approved'
+                          ? 'border-emerald-400/40'
+                          : (editForm.status || 'pending') === 'rejected'
+                          ? 'border-red-400/40'
+                          : 'border-yellow-400/40'
+                      }`}
+                    >
+                      <option value="pending">Pending</option>
+                      <option value="approved">Approved</option>
+                      <option value="rejected">Rejected</option>
+                    </select>
+                  </div>
+                  {editForm.status === 'rejected' && (
+                    <div className="md:col-span-2">
+                      <label className="block text-sm font-medium text-white mb-2">
+                        Rejection Reason <span className="text-red-400">*</span>
+                      </label>
+                      <textarea
+                        value={editForm.rejectionReason || ''}
+                        onChange={(e) => setEditForm({ ...editForm, rejectionReason: e.target.value })}
+                        rows={3}
+                        placeholder="Why is this student being rejected?"
+                        className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-purple-500 resize-none"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
               <div className="p-6 border-t border-white/10 flex gap-3 justify-end">
