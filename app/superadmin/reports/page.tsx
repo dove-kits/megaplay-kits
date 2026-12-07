@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useRouter } from 'next/navigation';
 import Image from 'next/image';
@@ -12,6 +12,7 @@ import {
   AttendanceRecord,
 } from '@/lib/services/attendanceService';
 import { getBaseCommittees, BaseCommittee } from '@/lib/services/committeeService';
+import { getAllStudents } from '@/lib/services/studentService';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -35,6 +36,10 @@ export default function SuperAdminReportsPage() {
   const [selectedSession, setSelectedSession] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
   const [selectedCommittee, setSelectedCommittee] = useState<string>('all');
+  const [selectedHostel, setSelectedHostel] = useState<string>('all');
+
+  // regno (uppercase) -> hostel, built from the students collection
+  const [hostelByRegno, setHostelByRegno] = useState<Record<string, string>>({});
 
   // UI State
   const [loadingData, setLoadingData] = useState(false);
@@ -82,6 +87,12 @@ export default function SuperAdminReportsPage() {
     }
   }, []);
 
+  // Get a record's hostel (from the student list, falling back to the record itself)
+  const getHostel = useCallback((record: AttendanceRecord): string => {
+    const regno = (record.regno || '').toString().trim().toUpperCase();
+    return hostelByRegno[regno] || ((record as any).hostel || '').toString().trim();
+  }, [hostelByRegno]);
+
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
@@ -96,11 +107,20 @@ export default function SuperAdminReportsPage() {
       setCurrentYear(settings.currentYear);
 
       setLoadingData(true);
-      const [attendance, sessions, committees] = await Promise.all([
+      const [attendance, sessions, committees, students] = await Promise.all([
         getAllAttendance(settings.currentYear),
         getAllSessions(settings.currentYear),
         getBaseCommittees(),
+        getAllStudents(settings.currentYear),
       ]);
+
+      const hostelMap: Record<string, string> = {};
+      (students || []).forEach((s) => {
+        if (s?.regno && s?.hostel) {
+          hostelMap[s.regno.trim().toUpperCase()] = s.hostel.trim();
+        }
+      });
+      setHostelByRegno(hostelMap);
 
       setAllAttendance(attendance);
       setAllSessions(sessions);
@@ -156,8 +176,30 @@ export default function SuperAdminReportsPage() {
       filtered = filtered.filter((record) => record.registeredCommittee === selectedCommittee);
     }
 
+    if (selectedHostel !== 'all') {
+      if (selectedHostel === '__none__') {
+        filtered = filtered.filter((record) => !getHostel(record));
+      } else {
+        filtered = filtered.filter((record) => getHostel(record) === selectedHostel);
+      }
+    }
+
     setFilteredAttendance(filtered);
-  }, [selectedDate, selectedSession, selectedCategory, selectedCommittee, allAttendance]);
+  }, [selectedDate, selectedSession, selectedCategory, selectedCommittee, selectedHostel, allAttendance, getHostel]);
+
+  // Hostels that actually appear in this year's attendance
+  const uniqueHostels = useMemo(() => {
+    return Array.from(
+      new Set(allAttendance.map((r) => getHostel(r)).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+  }, [allAttendance, getHostel]);
+
+  const hasRecordsWithoutHostel = useMemo(
+    () => allAttendance.some((r) => !getHostel(r)),
+    [allAttendance, getHostel]
+  );
+
+  const getHostelLabel = (value: string) => (value === '__none__' ? 'No Hostel / Day Scholar' : value);
 
   const handleLogout = async () => {
     if (isLoggingOut) return;
@@ -210,7 +252,11 @@ export default function SuperAdminReportsPage() {
     if (selectedCommittee !== 'all') {
       parts.push(`Committee: ${getCommitteeName(selectedCommittee)}`);
     }
-    
+
+    if (selectedHostel !== 'all') {
+      parts.push(`Hostel: ${getHostelLabel(selectedHostel)}`);
+    }
+
     return parts.length > 0 ? parts.join(' | ') : 'All Records';
   };
 
@@ -224,12 +270,13 @@ export default function SuperAdminReportsPage() {
     setExporting(true);
 
     const filterInfo = getFilterSummary();
-    const header = ['Regno', 'Name', 'Committee'];
+    const header = ['Regno', 'Name', 'Committee', 'Hostel'];
     const rows = filteredAttendance.map((r) =>
       [
         r.regno,
         r.studentName,
         getCommitteeName(r.registeredCommittee),
+        getHostel(r) || '-',
       ]
         .map((v) => `"${(v ?? '').toString().replace(/"/g, '""')}"`)
         .join(',')
@@ -269,12 +316,13 @@ export default function SuperAdminReportsPage() {
       Regno: r.regno,
       Name: r.studentName,
       Committee: getCommitteeName(r.registeredCommittee),
+      Hostel: getHostel(r) || '-',
     }));
 
     const worksheet = XLSX.utils.json_to_sheet(data);
-    
+
     XLSX.utils.sheet_add_aoa(worksheet, [[filterInfo]], { origin: 'A1' });
-    XLSX.utils.sheet_add_aoa(worksheet, [['Regno', 'Name', 'Committee']], { origin: 'A3' });
+    XLSX.utils.sheet_add_aoa(worksheet, [['Regno', 'Name', 'Committee', 'Hostel']], { origin: 'A3' });
     XLSX.utils.sheet_add_json(worksheet, data, { origin: 'A4', skipHeader: true });
 
     const workbook = XLSX.utils.book_new();
@@ -284,6 +332,7 @@ export default function SuperAdminReportsPage() {
       { wch: 15 },
       { wch: 30 },
       { wch: 25 },
+      { wch: 20 },
     ];
     worksheet['!cols'] = maxWidths;
 
@@ -330,15 +379,20 @@ export default function SuperAdminReportsPage() {
       yPos += 6;
       doc.text(`Committee: ${getCommitteeName(selectedCommittee)}`, 14, yPos);
     }
+    if (selectedHostel !== 'all') {
+      yPos += 6;
+      doc.text(`Hostel: ${getHostelLabel(selectedHostel)}`, 14, yPos);
+    }
 
     const tableData = filteredAttendance.map((r) => [
       r.regno,
       r.studentName,
       getCommitteeName(r.registeredCommittee),
+      getHostel(r) || '-',
     ]);
 
     autoTable(doc, {
-      head: [['Regno', 'Name', 'Committee']],
+      head: [['Regno', 'Name', 'Committee', 'Hostel']],
       body: tableData,
       startY: yPos + 8,
       theme: 'grid',
@@ -357,9 +411,10 @@ export default function SuperAdminReportsPage() {
         lineColor: [0, 0, 0],
       },
       columnStyles: {
-        0: { cellWidth: 40 },
-        1: { cellWidth: 80 },
-        2: { cellWidth: 60 },
+        0: { cellWidth: 35 },
+        1: { cellWidth: 65 },
+        2: { cellWidth: 45 },
+        3: { cellWidth: 37 },
       },
       didDrawPage: (data) => {
         const pageCount = (doc as any).internal.getNumberOfPages();
@@ -528,7 +583,7 @@ export default function SuperAdminReportsPage() {
                   <h2 className="text-2xl font-bold text-white">Advanced Filters</h2>
                 </div>
 
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-4">
                   {/* Date Filter */}
                   <div>
                     <label className="block text-sm font-medium text-white mb-2">
@@ -615,10 +670,32 @@ export default function SuperAdminReportsPage() {
                       ))}
                     </select>
                   </div>
+
+                  {/* Hostel Filter */}
+                  <div>
+                    <label className="block text-sm font-medium text-white mb-2">
+                      Filter by Hostel
+                    </label>
+                    <select
+                      value={selectedHostel}
+                      onChange={(e) => setSelectedHostel(e.target.value)}
+                      className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 transition-all [&>option]:bg-slate-800 [&>option]:text-white"
+                    >
+                      <option value="all">All Hostels</option>
+                      {uniqueHostels.map((hostel) => (
+                        <option key={hostel} value={hostel}>
+                          {hostel}
+                        </option>
+                      ))}
+                      {hasRecordsWithoutHostel && (
+                        <option value="__none__">No Hostel / Day Scholar</option>
+                      )}
+                    </select>
+                  </div>
                 </div>
 
                 {/* Clear Filters */}
-                {(selectedDate || selectedSession || selectedCategory !== 'all' || selectedCommittee !== 'all') && (
+                {(selectedDate || selectedSession || selectedCategory !== 'all' || selectedCommittee !== 'all' || selectedHostel !== 'all') && (
                   <div className="mt-6 flex items-center justify-between bg-white/5 rounded-2xl p-4 border border-white/10">
                     <p className="text-sm text-white/70">
                       Active filters applied • Showing {filteredAttendance.length} of {allAttendance.length} records
@@ -629,6 +706,7 @@ export default function SuperAdminReportsPage() {
                         setSelectedSession('');
                         setSelectedCategory('all');
                         setSelectedCommittee('all');
+                        setSelectedHostel('all');
                       }}
                       className="px-6 py-2 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-xl transition-all flex items-center gap-2"
                     >
@@ -755,6 +833,9 @@ export default function SuperAdminReportsPage() {
                           <th className="px-4 py-3 text-left text-xs font-medium text-white uppercase tracking-wider">
                             Committee
                           </th>
+                          <th className="px-4 py-3 text-left text-xs font-medium text-white uppercase tracking-wider">
+                            Hostel
+                          </th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/5">
@@ -769,6 +850,9 @@ export default function SuperAdminReportsPage() {
                               <td className="px-4 py-3 text-slate-200">{record.studentName}</td>
                               <td className="px-4 py-3 text-slate-300">
                                 {getCommitteeName(record.registeredCommittee)}
+                              </td>
+                              <td className="px-4 py-3 text-slate-300">
+                                {getHostel(record) || '—'}
                               </td>
                             </tr>
                           );
