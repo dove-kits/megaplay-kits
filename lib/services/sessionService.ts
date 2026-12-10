@@ -5,7 +5,6 @@ import {
   setDoc,
   getDoc,
   getDocs,
-  deleteDoc,
   query,
   where,
   serverTimestamp,
@@ -14,23 +13,39 @@ import {
   getCountFromServer,
   arrayUnion,
   arrayRemove,
+  deleteField,
 } from 'firebase/firestore';
 import { db } from '../firebase/config';
 import { getYearCollectionName } from './settingsService';
 import { TTLCache } from '../utils/ttlCache';
 
-// Session lists change rarely: cache per year for 5 minutes.
-// Every write in this file clears the cache for that year.
-const sessionsCache = new TTLCache<Session[]>(5 * 60 * 1000);
+// ---------- hours ----------
 
-// Summary doc cache (2 min). Cleared by every write below.
-const summaryCache = new TTLCache<SessionsSummary>(2 * 60 * 1000);
+/** Hours credited per Present when a session has no `hours` (all old sessions). */
+export const DEFAULT_SESSION_HOURS = 2;
+export const MIN_SESSION_HOURS = 0.5;
+export const MAX_SESSION_HOURS = 12;
+
+/** Hours a session is worth. Missing / invalid -> DEFAULT_SESSION_HOURS. */
+export const getSessionHours = (s?: { hours?: unknown } | null): number => {
+  const h = Number(s?.hours);
+  return Number.isFinite(h) && h > 0 ? h : DEFAULT_SESSION_HOURS;
+};
+
+const isValidHours = (h: unknown): h is number =>
+  typeof h === 'number' && Number.isFinite(h) && h >= MIN_SESSION_HOURS && h <= MAX_SESSION_HOURS;
+
+/** A new session: plain name (default hours) or { name, hours }. */
+export type NewSession = string | { name: string; hours?: number };
+
+// ---------- types ----------
 
 export interface Session {
   sessionId: string;
   date: string; // YYYY-MM-DD format
   sessionNumber: number;
   name: string;
+  hours?: number; // hours credited per Present (missing on old sessions -> 2)
   createdBy: string;
   createdAt: any;
   status: 'active' | 'completed' | 'cancelled';
@@ -41,11 +56,33 @@ export interface Session {
 /**
  * Sessions summary: { "2026-11-04": [1,2,3], "2026-11-03": [1,2] }
  * Only NON-cancelled sessions are listed.
- * Lives in ONE doc: years/{year}/meta/sessionsSummary
- * so student pages can learn "which dates / sessions exist" with 1 read
- * instead of reading every session document.
  */
 export type SessionsSummary = Record<string, number[]>;
+
+/**
+ * Hours per session: { "2026-11-04": { "1": 2, "2": 1.5 } }
+ * A missing entry means DEFAULT_SESSION_HOURS (true for all old sessions).
+ */
+export type SessionHoursMap = Record<string, Record<string, number>>;
+
+/**
+ * Everything in ONE doc: years/{year}/meta/sessionsSummary
+ *   { dates: SessionsSummary, hours: SessionHoursMap }
+ * so student pages can learn which sessions exist AND their hours with 1 read.
+ */
+export interface SessionsSummaryDoc {
+  dates: SessionsSummary;
+  hours: SessionHoursMap;
+}
+
+// ---------- caches ----------
+
+// Session lists change rarely: cache per year for 5 minutes.
+// Every write in this file clears the cache for that year.
+const sessionsCache = new TTLCache<Session[]>(5 * 60 * 1000);
+
+// Summary doc cache (2 min). Cleared by every write below.
+const summaryCache = new TTLCache<SessionsSummaryDoc>(2 * 60 * 1000);
 
 // Firestore allows 500 operations per batch; stay safely below.
 const BATCH_LIMIT = 450;
@@ -73,14 +110,14 @@ export const getLocalDateString = (d: Date = new Date()): string => {
 };
 
 /**
- * Sessions summary (1 read, cached 2 min).
- * Returns {} if the doc does not exist yet (run rebuildSessionsSummary once
- * for years created before this change).
+ * Full summary doc: dates + hours (1 read, cached 2 min).
+ * Returns empty maps if the doc does not exist yet (run rebuildSessionsSummary
+ * once for years created before the summary existed).
  */
-export const getSessionsSummary = async (
+export const getSessionsSummaryWithHours = async (
   year: string,
   force = false
-): Promise<SessionsSummary> => {
+): Promise<SessionsSummaryDoc> => {
   if (!force) {
     const cached = summaryCache.get(year);
     if (cached) return cached;
@@ -88,14 +125,27 @@ export const getSessionsSummary = async (
 
   try {
     const snap = await getDoc(summaryRef(year));
-    const data = snap.exists() ? ((snap.data().dates || {}) as SessionsSummary) : {};
-    summaryCache.set(year, data);
-    return data;
+    const data = snap.exists() ? snap.data() : {};
+    const summary: SessionsSummaryDoc = {
+      dates: (data.dates || {}) as SessionsSummary,
+      hours: (data.hours || {}) as SessionHoursMap,
+    };
+    summaryCache.set(year, summary);
+    return summary;
   } catch (error) {
     console.error('Error getting sessions summary:', error);
-    return {};
+    return { dates: {}, hours: {} };
   }
 };
+
+/**
+ * Sessions summary, dates only (unchanged API for existing callers).
+ * Shares the same read + cache as getSessionsSummaryWithHours.
+ */
+export const getSessionsSummary = async (
+  year: string,
+  force = false
+): Promise<SessionsSummary> => (await getSessionsSummaryWithHours(year, force)).dates;
 
 /** Total non-cancelled sessions, computed from a summary (0 reads). */
 export const getTotalSessionsFromSummary = (summary: SessionsSummary): number =>
@@ -107,27 +157,51 @@ export const getSummaryDates = (summary: SessionsSummary): string[] =>
     .filter((d) => (summary[d] || []).length > 0)
     .sort((a, b) => b.localeCompare(a));
 
+/** Hours of one session from the summary (0 reads). */
+export const getHoursFromSummary = (
+  summary: SessionsSummaryDoc,
+  date: string,
+  sessionNumber: number
+): number => getSessionHours({ hours: summary.hours?.[date]?.[String(sessionNumber)] });
+
+/**
+ * Total hours of all non-cancelled sessions (0 reads).
+ * Pass `upToDate` (e.g. today) to skip future sessions.
+ */
+export const getTotalHoursFromSummary = (
+  summary: SessionsSummaryDoc,
+  upToDate?: string
+): number =>
+  Object.entries(summary.dates).reduce((sum, [date, numbers]) => {
+    if (upToDate && date > upToDate) return sum;
+    return sum + (numbers || []).reduce((s, n) => s + getHoursFromSummary(summary, date, n), 0);
+  }, 0);
+
 /**
  * ONE-TIME (per year) rebuild of the summary from the session documents.
  * Cost: 1 read per session + 1 write. Run it from an admin button for
  * years whose sessions were created before the summary existed.
  */
-export const rebuildSessionsSummary = async (year: string): Promise<SessionsSummary> => {
+export const rebuildSessionsSummary = async (year: string): Promise<SessionsSummaryDoc> => {
   const sessions = await getAllSessions(year, true);
 
   const dates: SessionsSummary = {};
-  sessions
-    .filter((s) => s.status !== 'cancelled')
-    .forEach((s) => {
+  const hours: SessionHoursMap = {};
+
+  sessions.forEach((s) => {
+    // Hours are kept for cancelled sessions too, so reactivating keeps them
+    (hours[s.date] ||= {})[String(s.sessionNumber)] = getSessionHours(s);
+    if (s.status !== 'cancelled') {
       (dates[s.date] ||= []).push(s.sessionNumber);
-    });
+    }
+  });
   Object.values(dates).forEach((list) => list.sort((a, b) => a - b));
 
   // Full replace (no merge) so stale dates disappear.
-  await setDoc(summaryRef(year), { dates });
+  await setDoc(summaryRef(year), { dates, hours });
   summaryCache.delete(year);
   console.log(`✅ Rebuilt sessions summary for ${year} (${sessions.length} sessions)`);
-  return dates;
+  return { dates, hours };
 };
 
 /**
@@ -154,25 +228,32 @@ const resolveSession = async (
 
 // ---------- sessions ----------
 
-// Create multiple sessions for a date (sessions + summary in ONE batch)
+/**
+ * Create multiple sessions for a date (sessions + summary in ONE batch).
+ * `sessions` can be plain names (default hours) or { name, hours }.
+ */
 export const createSessions = async (
   year: string,
   date: string,
-  sessionNames: string[],
+  sessions: NewSession[],
   createdBy: string
 ): Promise<void> => {
   const colName = getYearCollectionName('sessions', year);
   const batch = writeBatch(db);
+  const hoursForDate: Record<string, number> = {};
 
-  sessionNames.forEach((name, index) => {
-    const sessionId = `session_${date.replace(/-/g, '')}_${index + 1}`;
-    const ref = doc(db, colName, sessionId);
+  sessions.forEach((entry, index) => {
+    const sessionNumber = index + 1;
+    const name = typeof entry === 'string' ? entry : entry.name;
+    const hours = getSessionHours(typeof entry === 'string' ? undefined : entry);
+    const sessionId = `session_${date.replace(/-/g, '')}_${sessionNumber}`;
 
     const sessionData: Session = {
       sessionId,
       date,
-      sessionNumber: index + 1,
-      name: name.trim() || `Session ${index + 1}`,
+      sessionNumber,
+      name: (name || '').trim() || `Session ${sessionNumber}`,
+      hours,
       createdBy,
       createdAt: serverTimestamp(),
       status: 'active',
@@ -180,19 +261,23 @@ export const createSessions = async (
       year,
     };
 
-    batch.set(ref, sessionData);
+    batch.set(doc(db, colName, sessionId), sessionData);
+    hoursForDate[String(sessionNumber)] = hours;
   });
 
-  // Summary: replace this date's list (merge keeps the other dates)
+  // Summary: replace this date's list + hours (merge keeps the other dates)
   batch.set(
     summaryRef(year),
-    { dates: { [date]: sessionNames.map((_, i) => i + 1) } },
+    {
+      dates: { [date]: sessions.map((_, i) => i + 1) },
+      hours: { [date]: hoursForDate },
+    },
     { merge: true }
   );
 
   await batch.commit();
   invalidate(year);
-  console.log(`✅ Created ${sessionNames.length} sessions for ${date}`);
+  console.log(`✅ Created ${sessions.length} sessions for ${date}`);
 };
 
 // Get sessions by date
@@ -283,7 +368,7 @@ export const getSessionById = async (
   }
 };
 
-// Update session name (summary only stores numbers, so no summary change)
+// Update session name (summary only stores numbers + hours, so no summary change)
 export const updateSessionName = async (
   year: string,
   sessionId: string,
@@ -299,6 +384,43 @@ export const updateSessionName = async (
     invalidate(year);
   } catch (error) {
     console.error('Error updating session name:', error);
+    throw error;
+  }
+};
+
+/**
+ * Change the hours of an existing session: session doc + summary in one batch.
+ * Every student's hours for this session update automatically, because hours
+ * are read from the session, not stored on attendance records.
+ */
+export const updateSessionHours = async (
+  year: string,
+  sessionId: string,
+  hours: number,
+  sessionHint?: Pick<Session, 'date' | 'sessionNumber'>
+): Promise<void> => {
+  try {
+    if (!isValidHours(hours)) {
+      throw new Error(`Hours must be between ${MIN_SESSION_HOURS} and ${MAX_SESSION_HOURS}`);
+    }
+
+    const colName = getYearCollectionName('sessions', year);
+    const info = await resolveSession(year, sessionId, sessionHint);
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, colName, sessionId), { hours });
+    if (info) {
+      batch.set(
+        summaryRef(year),
+        { hours: { [info.date]: { [String(info.sessionNumber)]: hours } } },
+        { merge: true }
+      );
+    }
+    await batch.commit();
+
+    invalidate(year);
+  } catch (error) {
+    console.error('Error updating session hours:', error);
     throw error;
   }
 };
@@ -328,7 +450,7 @@ export const checkSessionAttendance = async (
 /**
  * Delete session (and optionally its attendance).
  * A single batch is limited to 500 operations, so attendance is deleted in
- * chunks. The session doc + summary entry are removed last (in one batch)
+ * chunks. The session doc + summary entries are removed last (in one batch)
  * so a failed run can be retried.
  *
  * `sessionHint` (date + sessionNumber) avoids an extra read; the manage page
@@ -365,7 +487,10 @@ export const deleteSession = async (
     if (info) {
       finalBatch.set(
         summaryRef(year),
-        { dates: { [info.date]: arrayRemove(info.sessionNumber) } },
+        {
+          dates: { [info.date]: arrayRemove(info.sessionNumber) },
+          hours: { [info.date]: { [String(info.sessionNumber)]: deleteField() } },
+        },
         { merge: true }
       );
     }
@@ -477,6 +602,7 @@ export const getTodaySessions = async (year: string): Promise<Session[]> => {
 
 /**
  * Cancel a session: status + summary entry in one batch.
+ * Hours stay in the summary so reactivating restores them.
  * `sessionHint` is optional (saves a read if the session is not cached).
  */
 export const cancelSession = async (
@@ -557,7 +683,7 @@ export const updateSessionAttendanceCount = async (
 
 /**
  * Create a single session for a date (for adding to existing dates).
- * Session doc + summary entry are written in one batch.
+ * Session doc + summary entries are written in one batch.
  * Returns the created session so the UI can append it without re-reading.
  */
 export const createSingleSession = async (
@@ -565,9 +691,11 @@ export const createSingleSession = async (
   date: string,
   sessionNumber: number,
   sessionName: string,
-  createdBy: string
+  createdBy: string,
+  hours: number = DEFAULT_SESSION_HOURS
 ): Promise<Session> => {
   const colName = getYearCollectionName('sessions', year);
+  const sessionHours = getSessionHours({ hours });
 
   // Unique ID using timestamp to avoid conflicts
   const sessionId = `session_${date.replace(/-/g, '')}_${sessionNumber}_${Date.now()}`;
@@ -578,6 +706,7 @@ export const createSingleSession = async (
     date,
     sessionNumber,
     name: sessionName.trim() || `New Session ${sessionNumber}`,
+    hours: sessionHours,
     createdBy,
     createdAt: serverTimestamp(),
     status: 'active',
@@ -589,13 +718,16 @@ export const createSingleSession = async (
   batch.set(ref, sessionData);
   batch.set(
     summaryRef(year),
-    { dates: { [date]: arrayUnion(sessionNumber) } },
+    {
+      dates: { [date]: arrayUnion(sessionNumber) },
+      hours: { [date]: { [String(sessionNumber)]: sessionHours } },
+    },
     { merge: true }
   );
   await batch.commit();
 
   invalidate(year);
-  console.log(`✅ Created session ${sessionNumber} for ${date}`);
+  console.log(`✅ Created session ${sessionNumber} for ${date} (${sessionHours} hrs)`);
 
   return sessionData;
 };
@@ -605,8 +737,8 @@ export const createSingleSession = async (
  * costs ~1 read in total instead of 1 read per session.
  * `date >= '0'` skips placeholder docs (e.g. "_init") that have no date.
  *
- * NOTE: this counts cancelled sessions too. For student-facing percentages
- * prefer getTotalSessionsFromSummary(await getSessionsSummary(year)),
+ * NOTE: this counts cancelled sessions too. For student-facing numbers
+ * prefer getSessionsSummaryWithHours(year) + getTotalHoursFromSummary(),
  * which excludes cancelled sessions and needs no aggregation query.
  */
 export const getSessionCount = async (year: string): Promise<number> => {
