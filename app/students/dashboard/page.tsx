@@ -10,23 +10,23 @@ import { db } from '@/lib/firebase/config';
 import { getAppSettings, getYearCollectionName } from '@/lib/services/settingsService';
 import { getStudentByEmail, Student } from '@/lib/services/studentService';
 import {
-  getSessionsSummaryWithHours,
+  getSessionsSummaryWithTimes,
   getSummaryDates,
   getHoursFromSummary,
   getLocalDateString,
+  NON_ACADEMIC_TARGET_HOURS,
 } from '@/lib/services/sessionService';
 import { getStudentAttendanceByDates } from '@/lib/services/attendanceService';
 
-// Percentage is always out of this many hours (same as the Attendance page)
-const TARGET_HOURS = 40;
 // Which marked categories count as Present (same as the Attendance page)
 const COUNTED_CATEGORIES = ['od', 'scholarship', 'lab'];
 
 interface AttendanceStats {
   presentHours: number;
-  absentHours: number;
-  totalHours: number;
-  percentage: number;
+  heldHours: number;
+  nonAcademicHours: number;
+  overallPercentage: number;     // present hours / hours held
+  nonAcademicPercentage: number; // non-academic present hours / 40
 }
 
 export default function StudentDashboard() {
@@ -39,9 +39,10 @@ export default function StudentDashboard() {
   const [committeeName, setCommitteeName] = useState<string>('');
   const [attendanceStats, setAttendanceStats] = useState<AttendanceStats>({
     presentHours: 0,
-    absentHours: 0,
-    totalHours: 0,
-    percentage: 0,
+    heldHours: 0,
+    nonAcademicHours: 0,
+    overallPercentage: 0,
+    nonAcademicPercentage: 0,
   });
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
@@ -58,7 +59,7 @@ export default function StudentDashboard() {
   /**
    * Cost per visit:
    *   settings (cached) 0-1, student 1, summary 1, committee 1,
-   *   + about 1 read per session this student attended (needed for per-session hours).
+   *   + about 1 read per session this student attended.
    */
   const loadDashboardData = async () => {
     try {
@@ -112,9 +113,7 @@ export default function StudentDashboard() {
     if (!committeeKey) return;
 
     try {
-      const snap = await getDoc(
-        doc(db, getYearCollectionName('committees', year), committeeKey)
-      );
+      const snap = await getDoc(doc(db, getYearCollectionName('committees', year), committeeKey));
       const name = snap.exists() ? (snap.data()?.name as string | undefined) : undefined;
       setCommitteeName(name || committeeKey);
     } catch (error) {
@@ -125,17 +124,18 @@ export default function StudentDashboard() {
 
   /**
    * Same rules as the Attendance page:
-   *  - each session counts its OWN saved hours (old sessions = 2)
-   *  - only past/today non-cancelled sessions count
-   *  - today's unmarked sessions are not absent yet
-   *  - percentage = present hours / 40, capped at 100
+   *  - hours come from each session's start/end time (no time set = 0 hrs)
+   *  - time after 5 PM is non-academic
+   *  - only past/today non-cancelled sessions count; today's unmarked are not absent yet
+   *  - overall % = present hours / hours held
+   *  - non-academic % = non-academic present hours / 40 (capped at 100)
    */
   const calculateAttendanceStats = async (year: string, regno: string) => {
     try {
       const today = getLocalDateString();
 
-      // Summary doc (1 read): which sessions exist + their hours
-      const summary = await getSessionsSummaryWithHours(year);
+      // Summary doc (1 read): which sessions exist + their times
+      const summary = await getSessionsSummaryWithTimes(year);
       const heldDates = getSummaryDates(summary.dates).filter((d) => d <= today);
 
       // This student's records on those dates (~1 read per session attended)
@@ -151,26 +151,31 @@ export default function StudentDashboard() {
         });
 
       let presentHours = 0;
-      let absentHours = 0;
+      let heldHours = 0;
+      let nonAcademicHours = 0;
 
       heldDates.forEach((date) => {
         (summary.dates[date] || []).forEach((n) => {
           const h = getHoursFromSummary(summary, date, n);
           if (attended[date]?.has(n)) {
-            presentHours += h;
+            presentHours += h.total;
+            nonAcademicHours += h.nonAcademic;
+            heldHours += h.total;
           } else if (date !== today) {
-            absentHours += h;
+            heldHours += h.total;
           }
         });
       });
 
-      const percentage = Math.min(100, (presentHours / TARGET_HOURS) * 100);
+      const overall = heldHours > 0 ? (presentHours / heldHours) * 100 : 0;
+      const nonAcademic = Math.min(100, (nonAcademicHours / NON_ACADEMIC_TARGET_HOURS) * 100);
 
       setAttendanceStats({
         presentHours,
-        absentHours,
-        totalHours: presentHours + absentHours,
-        percentage: parseFloat(percentage.toFixed(1)),
+        heldHours,
+        nonAcademicHours,
+        overallPercentage: parseFloat(overall.toFixed(1)),
+        nonAcademicPercentage: parseFloat(nonAcademic.toFixed(1)),
       });
     } catch (error) {
       console.error('Failed to calculate attendance:', error);
@@ -214,7 +219,7 @@ export default function StudentDashboard() {
         <div className="absolute top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(59,130,246,0.08),transparent_50%)]"></div>
         <div className="absolute top-20 -left-40 w-80 h-80 bg-blue-500/15 rounded-full blur-[110px] animate-pulse"></div>
         <div className="absolute bottom-20 -right-40 w-80 h-80 bg-purple-500/15 rounded-full blur-[110px] animate-pulse"></div>
-        
+
         <div className="relative z-10 text-center">
           <div className="w-12 h-12 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
           <p className="text-white">Loading dashboard...</p>
@@ -236,7 +241,7 @@ export default function StudentDashboard() {
       {/* Background System */}
       <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
       <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(59,130,246,0.08),transparent_50%)]"></div>
-      
+
       {/* Animated Blobs */}
       <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-blue-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px]"></div>
@@ -249,13 +254,7 @@ export default function StudentDashboard() {
           <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="flex items-center justify-center">
-                <Image
-                  src="/klo2.svg"
-                  alt="MegaPlay"
-                  width={55}
-                  height={55}
-                  className="drop-shadow-2xl"
-                />
+                <Image src="/klo2.svg" alt="MegaPlay" width={55} height={55} className="drop-shadow-2xl" />
               </div>
               <div>
                 <h1 className="text-2xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent">
@@ -291,24 +290,12 @@ export default function StudentDashboard() {
                 <div className="relative flex-shrink-0">
                   <div className="w-32 h-32 sm:w-40 sm:h-40 rounded-2xl bg-gradient-to-br from-indigo-500 to-purple-600 overflow-hidden">
                     <div className="w-full h-full flex items-center justify-center">
-                      <span className="text-5xl sm:text-6xl font-bold text-white">
-                        {getInitials(student.name)}
-                      </span>
+                      <span className="text-5xl sm:text-6xl font-bold text-white">{getInitials(student.name)}</span>
                     </div>
                   </div>
                   <div className="absolute -bottom-2 -right-2 w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-emerald-500 flex items-center justify-center shadow-xl border-4 border-[#000000]">
-                    <svg
-                      className="w-4 h-4 sm:w-5 sm:h-5 text-white"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth={3}
-                        d="M5 13l4 4L19 7"
-                      />
+                    <svg className="w-4 h-4 sm:w-5 sm:h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
                     </svg>
                   </div>
                 </div>
@@ -318,14 +305,8 @@ export default function StudentDashboard() {
                   {/* Student Name and Details */}
                   <div className="text-center sm:text-left w-full">
                     <div className="flex items-center justify-center sm:justify-start gap-2 mb-2">
-                      <h2 className="text-xl sm:text-2xl font-bold text-white uppercase">
-                        {student.name}
-                      </h2>
-                      <svg
-                        className="w-5 h-5 sm:w-6 sm:h-6 text-blue-400"
-                        fill="currentColor"
-                        viewBox="0 0 20 20"
-                      >
+                      <h2 className="text-xl sm:text-2xl font-bold text-white uppercase">{student.name}</h2>
+                      <svg className="w-5 h-5 sm:w-6 sm:h-6 text-blue-400" fill="currentColor" viewBox="0 0 20 20">
                         <path
                           fillRule="evenodd"
                           d="M6.267 3.455a3.066 3.066 0 001.745-.723 3.066 3.066 0 013.976 0 3.066 3.066 0 001.745.723 3.066 3.066 0 012.812 2.812c.051.643.304 1.254.723 1.745a3.066 3.066 0 010 3.976 3.066 3.066 0 00-.723 1.745 3.066 3.066 0 01-2.812 2.812 3.066 3.066 0 00-1.745.723 3.066 3.066 0 01-3.976 0 3.066 3.066 0 00-1.745-.723 3.066 3.066 0 01-2.812-2.812 3.066 3.066 0 00-.723-1.745 3.066 3.066 0 010-3.976 3.066 3.066 0 00.723-1.745 3.066 3.066 0 012.812-2.812zm7.44 5.252a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z"
@@ -335,12 +316,7 @@ export default function StudentDashboard() {
                     </div>
 
                     <div className="flex items-center justify-center sm:justify-start gap-2 text-sm text-white/70 mb-4 sm:mb-0">
-                      <svg
-                        className="w-4 h-4"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                      >
+                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                         <path
                           strokeLinecap="round"
                           strokeLinejoin="round"
@@ -352,14 +328,22 @@ export default function StudentDashboard() {
                     </div>
                   </div>
 
-                  {/* Attendance Percentage Box */}
-                  <div className="w-full sm:w-auto">
-                    <div className="border-2 border-dashed border-white/20 rounded-xl px-6 py-3 flex flex-col items-center justify-center w-full sm:w-auto">
-                      <p className="text-xs text-white/60 uppercase tracking-wider mb-1">
+                  {/* Attendance Percentage Boxes */}
+                  <div className="w-full sm:w-auto flex gap-3">
+                    <div className="flex-1 sm:flex-none border-2 border-dashed border-white/20 rounded-xl px-4 sm:px-6 py-3 flex flex-col items-center justify-center">
+                      <p className="text-[10px] sm:text-xs text-white/60 uppercase tracking-wider mb-1">
                         Overall Attendance
                       </p>
-                      <p className={`text-3xl font-bold ${getPercentageColor(attendanceStats.percentage)}`}>
-                        {attendanceStats.percentage}%
+                      <p className={`text-2xl sm:text-3xl font-bold ${getPercentageColor(attendanceStats.overallPercentage)}`}>
+                        {attendanceStats.overallPercentage}%
+                      </p>
+                    </div>
+                    <div className="flex-1 sm:flex-none border-2 border-dashed border-amber-400/30 rounded-xl px-4 sm:px-6 py-3 flex flex-col items-center justify-center">
+                      <p className="text-[10px] sm:text-xs text-white/60 uppercase tracking-wider mb-1">
+                        Non-Academic
+                      </p>
+                      <p className={`text-2xl sm:text-3xl font-bold ${getPercentageColor(attendanceStats.nonAcademicPercentage)}`}>
+                        {attendanceStats.nonAcademicPercentage}%
                       </p>
                     </div>
                   </div>
@@ -377,41 +361,17 @@ export default function StudentDashboard() {
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-4">
                     <div className="w-14 h-14 rounded-xl bg-gradient-to-br from-blue-500 to-indigo-600 flex items-center justify-center shadow-xl group-hover:shadow-2xl transition-shadow">
-                      <svg
-                        className="w-7 h-7 text-white"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z"
-                        />
+                      <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
                       </svg>
                     </div>
                     <div>
-                      <h3 className="text-lg font-bold text-white mb-1">
-                        View Profile
-                      </h3>
-                      <p className="text-sm text-white/60">
-                        Complete personal & academic details
-                      </p>
+                      <h3 className="text-lg font-bold text-white mb-1">View Profile</h3>
+                      <p className="text-sm text-white/60">Complete personal & academic details</p>
                     </div>
                   </div>
-                  <svg
-                    className="w-6 h-6 text-indigo-300 group-hover:translate-x-1 transition-transform"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M9 5l7 7-7 7"
-                    />
+                  <svg className="w-6 h-6 text-indigo-300 group-hover:translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                   </svg>
                 </div>
               </Link>
@@ -424,41 +384,17 @@ export default function StudentDashboard() {
                 <div className="flex items-center justify-between">
                   <div className="flex items-center gap-4">
                     <div className="w-14 h-14 rounded-xl bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center shadow-xl group-hover:shadow-2xl transition-shadow">
-                      <svg
-                        className="w-7 h-7 text-white"
-                        fill="none"
-                        stroke="currentColor"
-                        viewBox="0 0 24 24"
-                      >
-                        <path
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          strokeWidth={2}
-                          d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4"
-                        />
+                      <svg className="w-7 h-7 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
                       </svg>
                     </div>
                     <div>
-                      <h3 className="text-lg font-bold text-white mb-1">
-                        View Attendance
-                      </h3>
-                      <p className="text-sm text-white/60">
-                        Date-wise attendance with sessions
-                      </p>
+                      <h3 className="text-lg font-bold text-white mb-1">View Attendance</h3>
+                      <p className="text-sm text-white/60">Date-wise attendance with sessions</p>
                     </div>
                   </div>
-                  <svg
-                    className="w-6 h-6 text-indigo-300 group-hover:translate-x-1 transition-transform"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M9 5l7 7-7 7"
-                    />
+                  <svg className="w-6 h-6 text-indigo-300 group-hover:translate-x-1 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
                   </svg>
                 </div>
               </Link>
