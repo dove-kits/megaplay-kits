@@ -6,7 +6,14 @@ import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import { getAppSettings } from '@/lib/services/settingsService';
 import { isCoordinator } from '@/lib/services/coordinatorService';
-import { getSessionsByDate, Session } from '@/lib/services/sessionService';
+import {
+  getSessionsByDate,
+  getLocalDateString,
+  getSessionHoursBreakdown,
+  formatHours,
+  formatTime12,
+  Session,
+} from '@/lib/services/sessionService';
 import {
   markAttendance,
   getSessionAttendance,
@@ -14,9 +21,10 @@ import {
   AttendanceRecord,
 } from '@/lib/services/attendanceService';
 import { getBaseCommittees, BaseCommittee } from '@/lib/services/committeeService';
-import { doc, getDoc } from 'firebase/firestore';
-import { db } from '@/lib/firebase/config';
-import { getYearCollectionName } from '@/lib/services/settingsService';
+
+type Notice =
+  | { kind: 'marked'; name: string; regno: string; committee: string; category: string; time: string }
+  | { kind: 'deleted'; name: string };
 
 export default function ODScholarshipMarkingPage() {
   const { user, loading: authLoading, signOut } = useAuth();
@@ -38,19 +46,15 @@ export default function ODScholarshipMarkingPage() {
   // Step 3: Marking
   const [regnoInput, setRegnoInput] = useState('');
   const [markedStudents, setMarkedStudents] = useState<AttendanceRecord[]>([]);
+  const [loadingMarked, setLoadingMarked] = useState(false);
   const [marking, setMarking] = useState(false);
   const [error, setError] = useState('');
-  const [successMessage, setSuccessMessage] = useState<{
-    name: string;
-    regno: string;
-    committee: string;
-    category: string;
-    time: string;
-  } | null>(null);
+  const [notice, setNotice] = useState<Notice | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Ref to the register number input so we can restore focus after each scan
   const regnoInputRef = useRef<HTMLInputElement>(null);
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Return focus to the scan input (deferred so it runs after React re-renders)
   const focusInput = () => {
@@ -59,14 +63,17 @@ export default function ODScholarshipMarkingPage() {
     }, 0);
   };
 
+  const showNotice = (n: Notice, ms: number) => {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    setNotice(n);
+    noticeTimer.current = setTimeout(() => setNotice(null), ms);
+  };
+
   // Get committee name by key from base committees
   const getCommitteeName = (key: string | undefined | null): string => {
     if (!key) return 'Unknown';
-
-    const committee = baseCommittees.find(c => c && c.key === key);
+    const committee = baseCommittees.find((c) => c && c.key === key);
     if (committee) return committee.name || key;
-
-    // Fallback: Format key as name
     return key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' ');
   };
 
@@ -77,14 +84,18 @@ export default function ODScholarshipMarkingPage() {
       return;
     }
     loadData();
-  }, [user, authLoading]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid, authLoading]);
 
   // Focus the input whenever a session is opened for marking
   useEffect(() => {
-    if (selectedSession) {
-      focusInput();
-    }
+    if (selectedSession) focusInput();
   }, [selectedSession]);
+
+  // Clear the notice timer when leaving the page
+  useEffect(() => () => {
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+  }, []);
 
   const loadData = async () => {
     try {
@@ -106,16 +117,15 @@ export default function ODScholarshipMarkingPage() {
         return;
       }
 
-      // Load base committees
       const committees = await getBaseCommittees();
       setBaseCommittees(Array.isArray(committees) ? committees : []);
 
-      // Set default date to today
-      const today = new Date().toISOString().split('T')[0];
+      // Today in LOCAL time (toISOString() is UTC: wrong date before 5:30 AM in India)
+      const today = getLocalDateString();
       setSelectedDate(today);
       await loadSessionsForDate(today, settings.currentYear);
-    } catch (error) {
-      console.error('Failed to load data:', error);
+    } catch (err) {
+      console.error('Failed to load data:', err);
       alert('Failed to load marking page.');
     } finally {
       setLoading(false);
@@ -131,12 +141,9 @@ export default function ODScholarshipMarkingPage() {
     try {
       const sessions = await getSessionsByDate(year, date);
       setAvailableSessions(sessions);
-
-      if (sessions.length === 0) {
-        setError('No sessions found for this date');
-      }
-    } catch (error) {
-      console.error('Failed to load sessions:', error);
+      if (sessions.length === 0) setError('No sessions found for this date');
+    } catch (err) {
+      console.error('Failed to load sessions:', err);
       setError('Failed to load sessions');
     } finally {
       setLoadingSessions(false);
@@ -148,31 +155,30 @@ export default function ODScholarshipMarkingPage() {
     setSelectedSession(null);
     setMarkedStudents([]);
     setError('');
-    setSuccessMessage(null);
-
-    if (currentYear) {
-      loadSessionsForDate(date, currentYear);
-    }
+    setNotice(null);
+    if (currentYear) loadSessionsForDate(date, currentYear);
   };
 
   const handleSessionSelect = async (session: Session) => {
+    if (session.status === 'cancelled') return;
+
     setSelectedSession(session);
     setError('');
-    setSuccessMessage(null);
+    setNotice(null);
     setRegnoInput('');
+    setMarkedStudents([]);
 
     if (!currentYear) return;
 
+    setLoadingMarked(true);
     try {
-      const attendance = await getSessionAttendance(currentYear, session.sessionId);
-      // Filter by markedCategory for OD/Scholarship page
-      const filtered = attendance.filter((a) =>
-        a.markedCategory === 'od' || a.markedCategory === 'scholarship'
-      );
-      setMarkedStudents(filtered);
-    } catch (error) {
-      console.error('Failed to load attendance:', error);
+      // Only OD + Scholarship records are read (not the whole session)
+      const attendance = await getSessionAttendance(currentYear, session.sessionId, ['od', 'scholarship']);
+      setMarkedStudents(attendance);
+    } catch (err) {
+      console.error('Failed to load attendance:', err);
     } finally {
+      setLoadingMarked(false);
       focusInput();
     }
   };
@@ -182,92 +188,59 @@ export default function ODScholarshipMarkingPage() {
 
     // Guard against double submits (e.g. scanner sending Enter twice)
     if (marking) return;
-
     if (!currentYear || !selectedSession || !user?.email) return;
-    if (!regnoInput.trim()) {
-      setError('Please enter a registration number');
-      focusInput();
-      return;
-    }
 
-    if (!selectedDate) {
-      setError('No date selected');
+    const regno = regnoInput.trim().toUpperCase();
+    if (!regno) {
+      setError('Please enter a registration number');
       focusInput();
       return;
     }
 
     setMarking(true);
     setError('');
-    setSuccessMessage(null);
+    setNotice(null);
 
     try {
-      // Get student's registered category first
-      const studentsCol = getYearCollectionName('students', currentYear);
-      const studentRef = doc(db, studentsCol, regnoInput.trim().toUpperCase());
-      const studentSnap = await getDoc(studentRef);
-
-      if (!studentSnap.exists()) {
-        setError('Student not found in database');
-        return;
-      }
-
-      const studentData = studentSnap.data();
-
-      if (studentData.status !== 'approved') {
-        setError('Student registration is not approved');
-        return;
-      }
-
-      // Determine the markedCategory based on student's registeredCategory
-      let markedCategory: 'od' | 'scholarship';
-
-      if (studentData.category === 'scholarship') {
-        markedCategory = 'scholarship';
-      } else {
-        // For 'normal' category students, mark as 'od'
-        markedCategory = 'od';
-      }
-
-      // Mark attendance with the appropriate category
+      // 'auto' = markAttendance reads the student once, checks approval and
+      // picks scholarship -> SCHOLARSHIP, otherwise OD (no extra read here)
       const result = await markAttendance(
         currentYear,
         selectedSession.sessionId,
         selectedSession.name,
-        selectedDate,
+        selectedSession.date,
         selectedSession.sessionNumber,
-        regnoInput.trim().toUpperCase(),
-        markedCategory,
+        regno,
+        'auto',
         user.email
       );
 
       if (result.success && result.record) {
-        const now = new Date();
-        const timeString = now.toLocaleTimeString('en-US', {
+        const timeString = new Date().toLocaleTimeString('en-US', {
           hour: '2-digit',
           minute: '2-digit',
           hour12: true,
         });
 
-        setSuccessMessage({
-          name: result.record.studentName,
-          regno: result.record.regno,
-          committee: getCommitteeName(result.record.registeredCommittee),
-          category:
-            result.record.markedCategory === 'scholarship'
-              ? 'SCHOLARSHIP'
-              : 'OD',
-          time: timeString,
-        });
+        showNotice(
+          {
+            kind: 'marked',
+            name: result.record.studentName,
+            regno: result.record.regno,
+            committee: getCommitteeName(result.record.registeredCommittee),
+            category: result.record.markedCategory === 'scholarship' ? 'SCHOLARSHIP' : 'OD',
+            time: timeString,
+          },
+          5000
+        );
 
         setMarkedStudents((prev) => [result.record!, ...prev]);
         setRegnoInput('');
-
-        setTimeout(() => setSuccessMessage(null), 5000);
       } else {
         setError(result.error || 'Failed to mark attendance');
       }
-    } catch (error) {
-      console.error('Failed to mark attendance:', error);
+    } catch (err) {
+      console.error('Failed to mark attendance:', err);
       setError('Failed to mark attendance. Please try again.');
     } finally {
       setMarking(false);
@@ -278,14 +251,11 @@ export default function ODScholarshipMarkingPage() {
 
   const handleDelete = async (attendanceId: string, studentName: string) => {
     if (!currentYear || !attendanceId) {
-      console.error('Missing currentYear or attendanceId');
       alert('Cannot delete: Missing required data');
       return;
     }
 
-    const confirmed = confirm(
-      `Are you sure you want to delete attendance for ${studentName}?`
-    );
+    const confirmed = confirm(`Are you sure you want to delete attendance for ${studentName}?`);
     if (!confirmed) {
       focusInput();
       return;
@@ -295,19 +265,10 @@ export default function ODScholarshipMarkingPage() {
 
     try {
       await deleteAttendance(currentYear, attendanceId);
-
       setMarkedStudents((prev) => prev.filter((s) => s.attendanceId !== attendanceId));
-
-      setSuccessMessage({
-        name: studentName,
-        regno: '',
-        committee: '',
-        category: '',
-        time: 'Deleted',
-      });
-      setTimeout(() => setSuccessMessage(null), 3000);
-    } catch (error) {
-      console.error('Failed to delete attendance:', error);
+      showNotice({ kind: 'deleted', name: studentName }, 3000);
+    } catch (err) {
+      console.error('Failed to delete attendance:', err);
       alert('Failed to delete attendance. Please try again.');
     } finally {
       setDeletingId(null);
@@ -321,18 +282,24 @@ export default function ODScholarshipMarkingPage() {
       await signOut();
       router.push('/login');
       router.refresh();
-    } catch (error) {
-      console.error('Logout failed:', error);
+    } catch (err) {
+      console.error('Logout failed:', err);
       alert('Failed to logout. Please try again.');
     } finally {
       setIsLoggingOut(false);
     }
   };
 
+  const sessionTimeLabel = (s: Session): string => {
+    const h = getSessionHoursBreakdown(s);
+    return h.hasTimes
+      ? `${formatTime12(s.startTime)} – ${formatTime12(s.endTime)} • ${formatHours(h.total)} hrs`
+      : 'Time not set';
+  };
+
   if (authLoading || loading) {
     return (
       <div className="min-h-screen flex items-center justify-center relative overflow-hidden bg-[#000000]">
-        {/* Background Elements */}
         <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
         <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
         <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px] animate-pulse"></div>
@@ -351,13 +318,10 @@ export default function ODScholarshipMarkingPage() {
       {/* Background System */}
       <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
       <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
-
-      {/* Animated Blobs */}
       <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[300px] h-[300px] bg-indigo-500/8 rounded-full blur-[90px]"></div>
 
-      {/* Content Layer */}
       <div className="relative z-10">
         {/* Header */}
         <header className="bg-white/5 backdrop-blur-xl border-b border-white/10 sticky top-0 z-50">
@@ -365,38 +329,21 @@ export default function ODScholarshipMarkingPage() {
             <div className="flex items-center gap-3">
               <button
                 onClick={() => router.push('/attendance/coordinator/mark')}
+                aria-label="Back"
                 className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center transition-colors"
               >
-                <svg
-                  className="w-5 h-5 text-white"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    strokeWidth={2}
-                    d="M15 19l-7-7 7-7"
-                  />
+                <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                 </svg>
               </button>
               <div className="flex items-center justify-center">
-                <Image
-                  src="/klo2.svg"
-                  alt="Logo"
-                  width={55}
-                  height={55}
-                  className="drop-shadow-2xl"
-                />
+                <Image src="/klo2.svg" alt="Logo" width={55} height={55} className="drop-shadow-2xl" />
               </div>
               <div>
                 <h1 className="text-xl sm:text-2xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent">
                   OD/Scholarship Attendance
                 </h1>
-                <p className="text-xs text-blue-400 font-medium">
-                  Coordinator • Year {currentYear || 'N/A'}
-                </p>
+                <p className="text-xs text-blue-400 font-medium">Coordinator • Year {currentYear || 'N/A'}</p>
               </div>
             </div>
 
@@ -423,18 +370,8 @@ export default function ODScholarshipMarkingPage() {
               {/* Date Selection */}
               <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl">
                 <h2 className="text-xl sm:text-2xl font-semibold text-white mb-4 sm:mb-6 flex items-center gap-2">
-                  <svg
-                    className="w-6 h-6 text-blue-400"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z"
-                    />
+                  <svg className="w-6 h-6 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
                   </svg>
                   Select Date
                 </h2>
@@ -442,7 +379,7 @@ export default function ODScholarshipMarkingPage() {
                   type="date"
                   value={selectedDate}
                   onChange={(e) => handleDateChange(e.target.value)}
-                  className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 [&::-webkit-calendar-picker-indicator]:invert"
+                  className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-blue-500 [color-scheme:dark]"
                 />
               </div>
 
@@ -454,18 +391,8 @@ export default function ODScholarshipMarkingPage() {
                 </div>
               ) : error && availableSessions.length === 0 ? (
                 <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-8 sm:p-10 text-center shadow-2xl">
-                  <svg
-                    className="w-16 h-16 text-white/30 mx-auto mb-4"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-                    />
+                  <svg className="w-16 h-16 text-white/30 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
                   <p className="text-white/60 text-lg">{error}</p>
                   <p className="text-white/40 text-sm mt-2">Try selecting a different date</p>
@@ -476,37 +403,32 @@ export default function ODScholarshipMarkingPage() {
                     Available Sessions ({availableSessions.length})
                   </h2>
                   <div className="space-y-3">
-                    {availableSessions.map((session) => (
-                      <button
-                        key={session.sessionId}
-                        onClick={() => handleSessionSelect(session)}
-                        className="w-full text-left px-4 sm:px-6 py-4 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-blue-400/50 rounded-2xl transition-all group"
-                      >
-                        <div className="flex items-center justify-between">
-                          <div className="flex-1">
-                            <p className="text-base sm:text-lg font-semibold text-white group-hover:text-blue-300 transition-colors">
-                              Session {session.sessionNumber}: {session.name}
-                            </p>
-                            <p className="text-xs sm:text-sm text-white/60 mt-1">
-                              {session.attendanceCount} students marked • {session.status}
-                            </p>
+                    {availableSessions.map((session) => {
+                      const cancelled = session.status === 'cancelled';
+                      return (
+                        <button
+                          key={session.sessionId}
+                          onClick={() => handleSessionSelect(session)}
+                          disabled={cancelled}
+                          className="w-full text-left px-4 sm:px-6 py-4 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-blue-400/50 rounded-2xl transition-all group disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-white/5 disabled:hover:border-white/10"
+                        >
+                          <div className="flex items-center justify-between">
+                            <div className="flex-1">
+                              <p className="text-base sm:text-lg font-semibold text-white group-hover:text-blue-300 transition-colors">
+                                Session {session.sessionNumber}: {session.name}
+                              </p>
+                              <p className="text-xs sm:text-sm text-white/60 mt-1">
+                                {sessionTimeLabel(session)} •{' '}
+                                <span className={cancelled ? 'text-red-300' : ''}>{session.status}</span>
+                              </p>
+                            </div>
+                            <svg className="w-5 h-5 sm:w-6 sm:h-6 text-white/40 group-hover:text-blue-300 transition-colors flex-shrink-0 ml-2" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                            </svg>
                           </div>
-                          <svg
-                            className="w-5 h-5 sm:w-6 sm:h-6 text-white/40 group-hover:text-blue-300 transition-colors flex-shrink-0 ml-2"
-                            fill="none"
-                            stroke="currentColor"
-                            viewBox="0 0 24 24"
-                          >
-                            <path
-                              strokeLinecap="round"
-                              strokeLinejoin="round"
-                              strokeWidth={2}
-                              d="M9 5l7 7-7 7"
-                            />
-                          </svg>
-                        </div>
-                      </button>
-                    ))}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               ) : null}
@@ -518,24 +440,23 @@ export default function ODScholarshipMarkingPage() {
               <div className="bg-white/5 backdrop-blur-xl border border-blue-400/30 rounded-3xl p-4 sm:p-6 shadow-2xl">
                 <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
                   <div>
-                    <h2 className="text-xl sm:text-2xl font-semibold text-white mb-1">
-                      {selectedSession.name}
-                    </h2>
+                    <h2 className="text-xl sm:text-2xl font-semibold text-white mb-1">{selectedSession.name}</h2>
                     <p className="text-xs sm:text-sm text-blue-300">
-                      {new Date(selectedDate + 'T00:00:00').toLocaleDateString('en-US', {
+                      {new Date(selectedSession.date + 'T00:00:00').toLocaleDateString('en-US', {
                         weekday: 'long',
                         year: 'numeric',
                         month: 'long',
                         day: 'numeric',
                       })}{' '}
-                      • Session {selectedSession.sessionNumber} • OD/Scholarship
+                      • Session {selectedSession.sessionNumber} • {sessionTimeLabel(selectedSession)} • OD/Scholarship
                     </p>
                   </div>
                   <button
                     onClick={() => {
                       setSelectedSession(null);
                       setMarkedStudents([]);
-                      setSuccessMessage(null);
+                      setNotice(null);
+                      setError('');
                     }}
                     className="px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-xl transition-all"
                   >
@@ -547,46 +468,31 @@ export default function ODScholarshipMarkingPage() {
               {/* Marking Form */}
               <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl">
                 <h3 className="text-lg sm:text-xl font-semibold text-white mb-4 flex items-center gap-2">
-                  <svg
-                    className="w-5 h-5 sm:w-6 sm:h-6 text-blue-400"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                    />
+                  <svg className="w-5 h-5 sm:w-6 sm:h-6 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                   </svg>
                   Scan or Enter Register Number
                 </h3>
 
                 <form onSubmit={handleMarkAttendance} className="space-y-4">
-                  <div>
-                    {/*
-                      readOnly (not disabled) while marking: a disabled input
-                      drops focus in the browser and never gets it back.
-                    */}
-                    <input
-                      ref={regnoInputRef}
-                      type="text"
-                      value={regnoInput}
-                      onChange={(e) => {
-                        setRegnoInput(e.target.value.toUpperCase());
-                        setError('');
-                        setSuccessMessage(null);
-                      }}
-                      placeholder="Scan barcode or type register number..."
-                      readOnly={marking}
-                      autoFocus
-                      autoComplete="off"
-                      className={`w-full bg-white/5 border-2 border-blue-500/60 rounded-2xl px-4 sm:px-6 py-3 sm:py-4 text-white text-base sm:text-lg placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 uppercase ${
-                        marking ? 'opacity-50' : ''
-                      }`}
-                    />
-                  </div>
+                  {/* readOnly (not disabled) while marking: a disabled input loses focus */}
+                  <input
+                    ref={regnoInputRef}
+                    type="text"
+                    value={regnoInput}
+                    onChange={(e) => {
+                      setRegnoInput(e.target.value.toUpperCase());
+                      setError('');
+                      setNotice(null);
+                    }}
+                    placeholder="Scan barcode or type register number..."
+                    readOnly={marking}
+                    autoFocus
+                    autoComplete="off"
+                    className={`w-full bg-white/5 border-2 border-blue-500/60 rounded-2xl px-4 sm:px-6 py-3 sm:py-4 text-white text-base sm:text-lg placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 uppercase ${
+                      marking ? 'opacity-50' : ''
+                    }`}
+                  />
 
                   <button
                     type="submit"
@@ -607,51 +513,33 @@ export default function ODScholarshipMarkingPage() {
                   </button>
                 </form>
 
-                {/* Success Message */}
-                {successMessage && (
+                {/* Success: marked */}
+                {notice?.kind === 'marked' && (
                   <div className="mt-4 px-4 sm:px-6 py-4 rounded-2xl bg-emerald-500/20 border-2 border-emerald-400/50 flex items-start gap-3 animate-[fadeInUp_0.5s_ease-out]">
-                    <div className="flex-shrink-0">
-                      <div className="w-8 h-8 bg-emerald-500 rounded-full flex items-center justify-center">
-                        <svg
-                          className="w-5 h-5 text-white"
-                          fill="none"
-                          stroke="currentColor"
-                          viewBox="0 0 24 24"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth={2.5}
-                            d="M5 13l4 4L19 7"
-                          />
-                        </svg>
-                      </div>
+                    <div className="w-8 h-8 bg-emerald-500 rounded-full flex items-center justify-center flex-shrink-0">
+                      <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
+                      </svg>
                     </div>
                     <div className="flex-1">
-                      <p className="text-emerald-100 font-semibold text-base sm:text-lg mb-1 flex items-center gap-2">
-                        <svg
-                          className="w-5 h-5"
-                          fill="none"
-                          stroke="currentColor"
-                          viewBox="0 0 24 24"
-                        >
-                          <path
-                            strokeLinecap="round"
-                            strokeLinejoin="round"
-                            strokeWidth={2}
-                            d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z"
-                          />
-                        </svg>
-                        Attendance Marked Successfully!
-                      </p>
+                      <p className="text-emerald-100 font-semibold text-base sm:text-lg mb-1">Attendance Marked Successfully!</p>
                       <p className="text-white font-bold text-lg sm:text-xl mb-2">
-                        {successMessage.name} ({successMessage.regno})
+                        {notice.name} ({notice.regno})
                       </p>
                       <p className="text-emerald-200 text-xs sm:text-sm">
-                        Committee: {successMessage.committee} • Category:{' '}
-                        {successMessage.category} • {successMessage.time}
+                        Committee: {notice.committee} • Category: {notice.category} • {notice.time}
                       </p>
                     </div>
+                  </div>
+                )}
+
+                {/* Success: deleted */}
+                {notice?.kind === 'deleted' && (
+                  <div className="mt-4 px-4 py-3 rounded-2xl bg-white/10 border border-white/20 text-white/90 text-sm flex items-center gap-2 animate-[fadeInUp_0.5s_ease-out]">
+                    <svg className="w-5 h-5 flex-shrink-0 text-red-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+                    </svg>
+                    Attendance deleted for <strong>{notice.name}</strong>
                   </div>
                 )}
 
@@ -668,88 +556,56 @@ export default function ODScholarshipMarkingPage() {
 
               {/* Marked Students */}
               <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl overflow-hidden shadow-2xl">
-                <div className="p-4 sm:p-6 border-b border-white/10">
-                  <h3 className="text-lg sm:text-xl font-semibold text-white">
-                    Session Attendance ({markedStudents.length})
-                  </h3>
-                  <p className="text-xs sm:text-sm text-white/60 mt-1">
-                    Students marked for this session
-                  </p>
+                <div className="p-4 sm:p-6 border-b border-white/10 flex items-center justify-between gap-3">
+                  <div>
+                    <h3 className="text-lg sm:text-xl font-semibold text-white">
+                      Session Attendance ({markedStudents.length})
+                    </h3>
+                    <p className="text-xs sm:text-sm text-white/60 mt-1">Students marked in OD/Scholarship for this session</p>
+                  </div>
+                  {loadingMarked && (
+                    <div className="w-5 h-5 border-2 border-blue-400 border-t-transparent rounded-full animate-spin"></div>
+                  )}
                 </div>
 
                 {markedStudents.length === 0 ? (
                   <div className="p-8 sm:p-12 text-center">
-                    <svg
-                      className="w-12 h-12 sm:w-16 sm:h-16 text-white/30 mx-auto mb-4"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        strokeWidth={2}
-                        d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                      />
+                    <svg className="w-12 h-12 sm:w-16 sm:h-16 text-white/30 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                     </svg>
-                    <p className="text-white/60 text-base sm:text-lg">No students marked yet</p>
-                    <p className="text-white/40 text-xs sm:text-sm mt-2">
-                      Start scanning or entering registration numbers
+                    <p className="text-white/60 text-base sm:text-lg">
+                      {loadingMarked ? 'Loading...' : 'No students marked yet'}
                     </p>
+                    {!loadingMarked && (
+                      <p className="text-white/40 text-xs sm:text-sm mt-2">Start scanning or entering registration numbers</p>
+                    )}
                   </div>
                 ) : (
                   <div className="overflow-x-auto">
                     <table className="w-full">
                       <thead className="bg-black/20 border-b border-white/10">
                         <tr>
-                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">
-                            Time
-                          </th>
-                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">
-                            Reg No
-                          </th>
-                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">
-                            Name
-                          </th>
-                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4 hidden md:table-cell">
-                            Committee
-                          </th>
-                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">
-                            Category
-                          </th>
-                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">
-                            Action
-                          </th>
+                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">Time</th>
+                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">Reg No</th>
+                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">Name</th>
+                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4 hidden md:table-cell">Committee</th>
+                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">Category</th>
+                          <th className="text-left text-xs sm:text-sm font-semibold text-slate-200 py-3 px-3 sm:px-4">Action</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/5">
                         {markedStudents.map((record, index) => {
                           const time = record.markedAt?.toDate
-                            ? record.markedAt.toDate().toLocaleTimeString('en-US', {
-                                hour: '2-digit',
-                                minute: '2-digit',
-                                hour12: true,
-                              })
+                            ? record.markedAt.toDate().toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true })
                             : '';
 
-                          const uniqueKey = record.attendanceId
-                            ? `od-${record.attendanceId}-${index}`
-                            : `od-temp-${record.regno}-${index}`;
-
                           return (
-                            <tr
-                              key={uniqueKey}
-                              className="hover:bg-white/5 transition-colors"
-                            >
+                            <tr key={record.attendanceId || `od-temp-${record.regno}-${index}`} className="hover:bg-white/5 transition-colors">
                               <td className="py-3 px-3 sm:px-4 text-xs sm:text-sm text-white/60">{time}</td>
                               <td className="py-3 px-3 sm:px-4">
-                                <span className="text-xs sm:text-sm font-mono font-semibold text-blue-400">
-                                  {record.regno}
-                                </span>
+                                <span className="text-xs sm:text-sm font-mono font-semibold text-blue-400">{record.regno}</span>
                               </td>
-                              <td className="py-3 px-3 sm:px-4 text-xs sm:text-sm text-white font-medium">
-                                {record.studentName}
-                              </td>
+                              <td className="py-3 px-3 sm:px-4 text-xs sm:text-sm text-white font-medium">{record.studentName}</td>
                               <td className="py-3 px-3 sm:px-4 text-xs sm:text-sm text-slate-300 hidden md:table-cell">
                                 {getCommitteeName(record.registeredCommittee)}
                               </td>
@@ -766,28 +622,14 @@ export default function ODScholarshipMarkingPage() {
                               </td>
                               <td className="py-3 px-3 sm:px-4">
                                 <button
-                                  onClick={() =>
-                                    handleDelete(record.attendanceId!, record.studentName)
-                                  }
+                                  onClick={() => handleDelete(record.attendanceId!, record.studentName)}
                                   disabled={deletingId === record.attendanceId || !record.attendanceId}
                                   className="px-2 sm:px-3 py-1.5 bg-red-500/20 hover:bg-red-500/30 text-red-300 text-[10px] sm:text-xs font-medium rounded-lg border border-red-400/30 hover:border-red-400/50 transition-all disabled:opacity-50 flex items-center gap-1"
                                 >
-                                  <svg
-                                    className="w-3 h-3 sm:w-4 sm:h-4"
-                                    fill="none"
-                                    stroke="currentColor"
-                                    viewBox="0 0 24 24"
-                                  >
-                                    <path
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      strokeWidth={2}
-                                      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"
-                                    />
+                                  <svg className="w-3 h-3 sm:w-4 sm:h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
                                   </svg>
-                                  <span className="hidden sm:inline">
-                                    {deletingId === record.attendanceId ? 'Deleting...' : 'Delete'}
-                                  </span>
+                                  <span className="hidden sm:inline">{deletingId === record.attendanceId ? 'Deleting...' : 'Delete'}</span>
                                 </button>
                               </td>
                             </tr>
