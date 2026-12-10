@@ -6,7 +6,6 @@ import { useRouter } from 'next/navigation';
 import Image from 'next/image';
 import { getAppSettings } from '@/lib/services/settingsService';
 import { isCoordinator } from '@/lib/services/coordinatorService';
-import { getBaseCommittees, BaseCommittee } from '@/lib/services/committeeService';
 
 export default function CoordinatorHomePage() {
   const { user, loading: authLoading, signOut } = useAuth();
@@ -15,8 +14,6 @@ export default function CoordinatorHomePage() {
   const [currentYear, setCurrentYear] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
-  const [baseCommittees, setBaseCommittees] = useState<BaseCommittee[]>([]);
-  const [activeCommittees, setActiveCommittees] = useState<string[]>([]);
 
   useEffect(() => {
     if (authLoading) return;
@@ -25,7 +22,14 @@ export default function CoordinatorHomePage() {
       return;
     }
     loadData();
-  }, [user, authLoading]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.uid, authLoading]);
+
+  // Warm up both marking pages so opening them is instant
+  useEffect(() => {
+    router.prefetch?.('/attendance/coordinator/mark/od-scholarship');
+    router.prefetch?.('/attendance/coordinator/mark/lab');
+  }, [router]);
 
   const loadData = async () => {
     try {
@@ -39,19 +43,13 @@ export default function CoordinatorHomePage() {
       }
 
       setCurrentYear(settings.currentYear);
-      setActiveCommittees(Array.isArray(settings.activeCommittees) ? settings.activeCommittees : []);
 
-      // Check if user is coordinator
       const isCoord = await isCoordinator(user?.email || '', settings.currentYear);
       if (!isCoord) {
         alert('Access denied. You are not a coordinator.');
         router.push('/login');
         return;
       }
-
-      // Load base committees for future use
-      const committees = await getBaseCommittees();
-      setBaseCommittees(Array.isArray(committees) ? committees : []);
     } catch (error) {
       console.error('Failed to load data:', error);
       alert('Failed to load coordinator page.');
@@ -77,12 +75,11 @@ export default function CoordinatorHomePage() {
   if (authLoading || loading) {
     return (
       <div className="min-h-screen flex items-center justify-center relative overflow-hidden bg-[#000000]">
-        {/* Background Elements */}
         <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
         <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
         <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px] animate-pulse"></div>
         <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px] animate-pulse"></div>
-        
+
         <div className="relative z-10 text-center">
           <div className="w-12 h-12 border-4 border-purple-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
           <p className="text-white">Loading...</p>
@@ -96,34 +93,23 @@ export default function CoordinatorHomePage() {
       {/* Background System */}
       <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
       <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
-      
-      {/* Animated Blobs */}
       <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[300px] h-[300px] bg-indigo-500/8 rounded-full blur-[90px]"></div>
 
-      {/* Content Layer */}
       <div className="relative z-10">
         {/* Header */}
         <header className="bg-white/5 backdrop-blur-xl border-b border-white/10 sticky top-0 z-50">
           <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
             <div className="flex items-center gap-3">
               <div className="flex items-center justify-center">
-                <Image
-                  src="/klo2.svg"
-                  alt="Logo"
-                  width={55}
-                  height={55}
-                  className="drop-shadow-2xl"
-                />
+                <Image src="/klo2.svg" alt="Logo" width={55} height={55} className="drop-shadow-2xl" />
               </div>
               <div>
                 <h1 className="text-xl sm:text-2xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent">
                   Mark Attendance
                 </h1>
-                <p className="text-xs text-purple-400 font-medium">
-                  Coordinator • Year {currentYear || 'N/A'}
-                </p>
+                <p className="text-xs text-purple-400 font-medium">Coordinator • Year {currentYear || 'N/A'}</p>
               </div>
             </div>
 
@@ -132,9 +118,7 @@ export default function CoordinatorHomePage() {
                 <div className="w-8 h-8 rounded-full bg-gradient-to-r from-purple-500 to-pink-600 flex items-center justify-center text-white font-semibold text-xs shadow-lg">
                   {user?.email?.charAt(0)?.toUpperCase() || 'C'}
                 </div>
-                <span className="text-white/90 font-medium max-w-[200px] truncate">
-                  {user?.email}
-                </span>
+                <span className="text-white/90 font-medium max-w-[200px] truncate">{user?.email}</span>
                 <span className="px-2 py-1 bg-purple-500/20 text-purple-300 border border-purple-400/30 text-xs rounded-full font-medium">
                   COORDINATOR
                 </span>
@@ -174,18 +158,8 @@ export default function CoordinatorHomePage() {
               onClick={() => router.push('/attendance/coordinator/dashboard')}
               className="flex items-center gap-2 px-4 py-2 bg-white/5 hover:bg-white/10 border border-white/10 hover:border-purple-400/50 rounded-xl text-white/90 hover:text-white transition-all"
             >
-              <svg
-                className="w-5 h-5"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  strokeWidth={2}
-                  d="M10 19l-7-7m0 0l7-7m-7 7h18"
-                />
+              <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 19l-7-7m0 0l7-7m-7 7h18" />
               </svg>
               <span className="font-medium text-sm">Back to Dashboard</span>
             </button>
@@ -195,9 +169,7 @@ export default function CoordinatorHomePage() {
             <h2 className="text-2xl sm:text-3xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent mb-3">
               Select Attendance Category
             </h2>
-            <p className="text-white/60 text-sm sm:text-base">
-              Choose the appropriate category to mark attendance
-            </p>
+            <p className="text-white/60 text-sm sm:text-base">Choose the appropriate category to mark attendance</p>
           </div>
 
           {/* Category Cards */}
@@ -208,58 +180,62 @@ export default function CoordinatorHomePage() {
               className="group relative bg-white/5 backdrop-blur-xl border border-white/10 hover:border-blue-400/50 rounded-3xl p-6 sm:p-10 text-left transition-all hover:scale-[1.02] hover:shadow-2xl active:scale-[0.98]"
             >
               <div className="absolute inset-0 bg-gradient-to-br from-blue-500/10 to-indigo-500/10 rounded-3xl opacity-0 group-hover:opacity-100 transition-opacity"></div>
-              
+
               <div className="relative">
-                {/* Icon */}
                 <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-blue-500/20 border border-blue-400/30 flex items-center justify-center mb-4 sm:mb-6 group-hover:scale-110 transition-transform shadow-xl">
-                  <svg
-                    className="w-8 h-8 sm:w-10 sm:h-10 text-blue-400"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"
-                    />
+                  <svg className="w-8 h-8 sm:w-10 sm:h-10 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
                   </svg>
                 </div>
 
-                {/* Title */}
                 <h3 className="text-xl sm:text-2xl font-bold text-white mb-2 sm:mb-3 group-hover:text-blue-300 transition-colors">
                   OD / Scholarship
                 </h3>
 
-                {/* Description */}
                 <p className="text-white/70 text-xs sm:text-sm mb-4 sm:mb-6 leading-relaxed">
-                  Mark attendance for students with On-Duty or Scholarship permissions.
-                  Regular committee attendance marking.
+                  Mark attendance for students with On-Duty or Scholarship permissions. Regular committee attendance
+                  marking.
                 </p>
 
-                {/* Arrow */}
                 <div className="flex items-center text-blue-400 font-medium text-sm">
                   <span>Start Marking</span>
-                  <svg
-                    className="w-5 h-5 ml-2 group-hover:translate-x-2 transition-transform"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
-                      strokeWidth={2}
-                      d="M13 7l5 5m0 0l-5 5m5-5H6"
-                    />
+                  <svg className="w-5 h-5 ml-2 group-hover:translate-x-2 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
                   </svg>
                 </div>
               </div>
             </button>
 
             {/* Lab Card */}
-           
+            <button
+              onClick={() => router.push('/attendance/coordinator/mark/lab')}
+              className="group relative bg-white/5 backdrop-blur-xl border border-white/10 hover:border-purple-400/50 rounded-3xl p-6 sm:p-10 text-left transition-all hover:scale-[1.02] hover:shadow-2xl active:scale-[0.98]"
+            >
+              <div className="absolute inset-0 bg-gradient-to-br from-purple-500/10 to-pink-500/10 rounded-3xl opacity-0 group-hover:opacity-100 transition-opacity"></div>
+
+              <div className="relative">
+                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-purple-500/20 border border-purple-400/30 flex items-center justify-center mb-4 sm:mb-6 group-hover:scale-110 transition-transform shadow-xl">
+                  <svg className="w-8 h-8 sm:w-10 sm:h-10 text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
+                  </svg>
+                </div>
+
+                <h3 className="text-xl sm:text-2xl font-bold text-white mb-2 sm:mb-3 group-hover:text-purple-300 transition-colors">
+                  Lab
+                </h3>
+
+                <p className="text-white/70 text-xs sm:text-sm mb-4 sm:mb-6 leading-relaxed">
+                  Mark attendance for students attending lab sessions. Recorded separately from OD/Scholarship.
+                </p>
+
+                <div className="flex items-center text-purple-400 font-medium text-sm">
+                  <span>Start Marking</span>
+                  <svg className="w-5 h-5 ml-2 group-hover:translate-x-2 transition-transform" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 7l5 5m0 0l-5 5m5-5H6" />
+                  </svg>
+                </div>
+              </div>
+            </button>
           </div>
         </main>
       </div>
