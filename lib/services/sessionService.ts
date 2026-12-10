@@ -71,16 +71,24 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
 
 /**
  * Hours of a session from its start/end time.
- * A session crossing 5 PM is split, e.g. 16:00-18:00 = 1 academic + 1 non-academic.
+ * A session crossing NON_ACADEMIC_START is split,
+ * e.g. with 16:30: 16:00-18:00 = 0.5 academic + 1.5 non-academic.
+ * On a NON-ACADEMIC DAY every hour is non-academic, whatever the time.
  * No (valid) times -> 0 hours.
  */
 export const getSessionHoursBreakdown = (
-  s?: { startTime?: string | null; endTime?: string | null } | null
+  s?: { startTime?: string | null; endTime?: string | null } | null,
+  nonAcademicDay: boolean = false
 ): SessionHoursBreakdown => {
   const start = timeToMinutes(s?.startTime);
   const end = timeToMinutes(s?.endTime);
   if (start === null || end === null || end <= start) {
     return { hasTimes: false, total: 0, academic: 0, nonAcademic: 0 };
+  }
+
+  if (nonAcademicDay) {
+    const total = round2((end - start) / 60);
+    return { hasTimes: true, total, academic: 0, nonAcademic: total };
   }
 
   const cutoff = timeToMinutes(NON_ACADEMIC_START)!;
@@ -125,14 +133,18 @@ export type SessionsSummary = Record<string, number[]>;
 /** Times per session: { "2026-11-04": { "1": { start: "09:00", end: "11:00" } } } */
 export type SessionTimesMap = Record<string, Record<string, { start: string; end: string }>>;
 
+/** Days the admin marked as fully non-academic: { "2026-12-20": true } */
+export type NonAcademicDaysMap = Record<string, boolean>;
+
 /**
  * Everything in ONE doc: years/{year}/meta/sessionsSummary
- *   { dates: SessionsSummary, times: SessionTimesMap }
+ *   { dates, times, nonAcademicDays }
  * so student pages learn which sessions exist AND their hours with 1 read.
  */
 export interface SessionsSummaryDoc {
   dates: SessionsSummary;
   times: SessionTimesMap;
+  nonAcademicDays: NonAcademicDaysMap;
 }
 
 // =====================================================================
@@ -171,7 +183,7 @@ export const getLocalDateString = (d: Date = new Date()): string => {
 // Summary
 // =====================================================================
 
-/** Full summary doc: dates + times (1 read, cached 2 min). */
+/** Full summary doc: dates + times + non-academic days (1 read, cached 2 min). */
 export const getSessionsSummaryWithTimes = async (
   year: string,
   force = false
@@ -187,12 +199,13 @@ export const getSessionsSummaryWithTimes = async (
     const summary: SessionsSummaryDoc = {
       dates: (data.dates || {}) as SessionsSummary,
       times: (data.times || {}) as SessionTimesMap,
+      nonAcademicDays: (data.nonAcademicDays || {}) as NonAcademicDaysMap,
     };
     summaryCache.set(year, summary);
     return summary;
   } catch (error) {
     console.error('Error getting sessions summary:', error);
-    return { dates: {}, times: {} };
+    return { dates: {}, times: {}, nonAcademicDays: {} };
   }
 };
 
@@ -212,6 +225,10 @@ export const getSummaryDates = (summary: SessionsSummary): string[] =>
     .filter((d) => (summary[d] || []).length > 0)
     .sort((a, b) => b.localeCompare(a));
 
+/** Is this date marked as a fully non-academic day? (0 reads) */
+export const isNonAcademicDay = (summary: SessionsSummaryDoc, date: string): boolean =>
+  summary.nonAcademicDays?.[date] === true;
+
 /** Hours of one session from the summary (0 reads). No times -> 0 hrs. */
 export const getHoursFromSummary = (
   summary: SessionsSummaryDoc,
@@ -219,7 +236,24 @@ export const getHoursFromSummary = (
   sessionNumber: number
 ): SessionHoursBreakdown => {
   const t = summary.times?.[date]?.[String(sessionNumber)];
-  return getSessionHoursBreakdown({ startTime: t?.start, endTime: t?.end });
+  return getSessionHoursBreakdown({ startTime: t?.start, endTime: t?.end }, isNonAcademicDay(summary, date));
+};
+
+/**
+ * Mark a whole date as non-academic (true) or back to a normal academic day (false).
+ * 1 write. Every student's hours for that date update automatically.
+ */
+export const setNonAcademicDay = async (
+  year: string,
+  date: string,
+  nonAcademic: boolean
+): Promise<void> => {
+  await setDoc(
+    summaryRef(year),
+    { nonAcademicDays: { [date]: nonAcademic ? true : deleteField() } },
+    { merge: true }
+  );
+  summaryCache.delete(year);
 };
 
 /**
@@ -227,6 +261,9 @@ export const getHoursFromSummary = (
  * Cost: 1 read per session + 1 write. Use the "Sync Summary" admin button.
  */
 export const rebuildSessionsSummary = async (year: string): Promise<SessionsSummaryDoc> => {
+  // Non-academic day flags exist ONLY in the summary doc, so keep them
+  const existing = await getSessionsSummaryWithTimes(year, true);
+  const nonAcademicDays = { ...existing.nonAcademicDays };
   const sessions = await getAllSessions(year, true);
 
   const dates: SessionsSummary = {};
@@ -244,10 +281,10 @@ export const rebuildSessionsSummary = async (year: string): Promise<SessionsSumm
   Object.values(dates).forEach((list) => list.sort((a, b) => a - b));
 
   // Full replace (no merge) so stale dates and the old `hours` map disappear.
-  await setDoc(summaryRef(year), { dates, times });
+  await setDoc(summaryRef(year), { dates, times, nonAcademicDays });
   summaryCache.delete(year);
   console.log(`✅ Rebuilt sessions summary for ${year} (${sessions.length} sessions)`);
-  return { dates, times };
+  return { dates, times, nonAcademicDays };
 };
 
 /**
@@ -277,12 +314,14 @@ const resolveSession = async (
 /**
  * Create multiple sessions for a date (sessions + summary in ONE batch).
  * `sessions` can be plain names or { name, startTime, endTime }.
+ * `options.nonAcademicDay` marks the whole date as non-academic in the same batch.
  */
 export const createSessions = async (
   year: string,
   date: string,
   sessions: NewSession[],
-  createdBy: string
+  createdBy: string,
+  options: { nonAcademicDay?: boolean } = {}
 ): Promise<void> => {
   const colName = getYearCollectionName('sessions', year);
   const batch = writeBatch(db);
@@ -319,6 +358,7 @@ export const createSessions = async (
     {
       dates: { [date]: sessions.map((_, i) => i + 1) },
       times: { [date]: timesForDate },
+      nonAcademicDays: { [date]: options.nonAcademicDay ? true : deleteField() },
     },
     { merge: true }
   );
