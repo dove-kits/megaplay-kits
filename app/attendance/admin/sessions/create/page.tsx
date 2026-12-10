@@ -158,6 +158,8 @@ export default function CreateSessionsPage() {
   const [selectedDate, setSelectedDate] = useState('');
   const [sessionCount, setSessionCount] = useState<number | string>(1);
   const [sessionInputs, setSessionInputs] = useState<SessionInput[]>([]);
+  // Whole day counts as non-academic (every hour, whatever the time)
+  const [nonAcademicDay, setNonAcademicDay] = useState(false);
   const [isGenerated, setIsGenerated] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -168,7 +170,7 @@ export default function CreateSessionsPage() {
   // Totals for the day (only sessions with valid times count)
   const dayTotals = sessionInputs.reduce(
     (acc, s) => {
-      const h = getSessionHoursBreakdown(s);
+      const h = getSessionHoursBreakdown(s, nonAcademicDay);
       return { total: acc.total + h.total, nonAcademic: acc.nonAcademic + h.nonAcademic };
     },
     { total: 0, nonAcademic: 0 }
@@ -237,6 +239,7 @@ export default function CreateSessionsPage() {
     setError('');
     setIsGenerated(false);
     setSessionInputs([]);
+    setNonAcademicDay(false);
 
     if (currentYear && newDate) {
       await checkExistingSessions(newDate, currentYear);
@@ -309,7 +312,8 @@ export default function CreateSessionsPage() {
         currentYear,
         selectedDate,
         sessionInputs.map((s) => ({ name: s.name.trim(), startTime: s.startTime, endTime: s.endTime })),
-        user.email
+        user.email,
+        { nonAcademicDay }
       );
 
       setShowSuccessModal(true);
@@ -479,6 +483,34 @@ export default function CreateSessionsPage() {
                   </p>
                 </div>
 
+                {/* Non-academic day toggle */}
+                <div className="flex items-start justify-between gap-4 bg-white/5 border border-white/10 rounded-2xl px-4 py-3">
+                  <div>
+                    <p className="text-sm font-medium text-white">Non-academic day</p>
+                    <p className="text-xs text-white/60 mt-1">
+                      Turn on if this whole day is non-academic. Every session&apos;s hours will count as
+                      non-academic, whatever the time. Off = normal day (after{' '}
+                      {formatTime12(NON_ACADEMIC_START)} is non-academic).
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={nonAcademicDay}
+                    aria-label="Non-academic day"
+                    onClick={() => setNonAcademicDay((v) => !v)}
+                    className={`relative inline-flex h-7 w-12 flex-shrink-0 rounded-full border transition-colors ${
+                      nonAcademicDay ? 'bg-amber-500 border-amber-400' : 'bg-white/10 border-white/20'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 h-[22px] w-[22px] rounded-full bg-white shadow transition-all ${
+                        nonAcademicDay ? 'left-[22px]' : 'left-0.5'
+                      }`}
+                    />
+                  </button>
+                </div>
+
                 <button
                   onClick={handleGenerateSessions}
                   disabled={!selectedDate}
@@ -511,8 +543,14 @@ export default function CreateSessionsPage() {
                           day: 'numeric',
                         })}
                       </strong>
-                      . Hours are worked out from the start and end time. Time after{' '}
-                      <strong>{formatTime12(NON_ACADEMIC_START)}</strong> counts as non-academic.
+                      . Hours are worked out from the start and end time.{' '}
+                      {nonAcademicDay ? (
+                        <strong className="text-amber-300">Non-academic day: every hour counts as non-academic.</strong>
+                      ) : (
+                        <>
+                          Time after <strong>{formatTime12(NON_ACADEMIC_START)}</strong> counts as non-academic.
+                        </>
+                      )}
                     </p>
                     {dayTotals.total > 0 && (
                       <p className="text-sm text-white mt-2">
@@ -540,7 +578,7 @@ export default function CreateSessionsPage() {
                   {sessionInputs.map((session, index) => {
                     const bothSet = !!session.startTime && !!session.endTime;
                     const rangeInvalid = bothSet && !isValidTimeRange(session.startTime, session.endTime);
-                    const h = getSessionHoursBreakdown(session);
+                    const h = getSessionHoursBreakdown(session, nonAcademicDay);
 
                     return (
                       <div key={session.sessionNumber} className="bg-white/5 border border-white/10 rounded-2xl p-4">
