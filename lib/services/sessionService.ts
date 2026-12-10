@@ -24,7 +24,7 @@ import { TTLCache } from '../utils/ttlCache';
 // =====================================================================
 
 /** From this time (IST, 24-hour HH:MM) onwards, hours are NON-ACADEMIC. */
-export const NON_ACADEMIC_START = '17:00';
+export const NON_ACADEMIC_START = '16:30';
 
 /** The non-academic percentage is out of this many hours. */
 export const NON_ACADEMIC_TARGET_HOURS = 40;
