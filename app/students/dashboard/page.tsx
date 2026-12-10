@@ -10,10 +10,17 @@ import { db } from '@/lib/firebase/config';
 import { getAppSettings, getYearCollectionName } from '@/lib/services/settingsService';
 import { getStudentByEmail, Student } from '@/lib/services/studentService';
 import {
-  getSessionsSummary,
-  getTotalSessionsFromSummary,
+  getSessionsSummaryWithHours,
+  getSummaryDates,
+  getHoursFromSummary,
+  getLocalDateString,
 } from '@/lib/services/sessionService';
-import { getStudentAttendanceCount } from '@/lib/services/attendanceService';
+import { getStudentAttendanceByDates } from '@/lib/services/attendanceService';
+
+// Percentage is always out of this many hours (same as the Attendance page)
+const TARGET_HOURS = 40;
+// Which marked categories count as Present (same as the Attendance page)
+const COUNTED_CATEGORIES = ['od', 'scholarship', 'lab'];
 
 interface AttendanceStats {
   presentHours: number;
@@ -49,9 +56,9 @@ export default function StudentDashboard() {
   }, [user?.uid, authLoading]);
 
   /**
-   * Cost per visit (about 4-5 reads, flat for the whole term):
-   *   settings (cached) 0-1, student 1, summary 1, count ~1, committee 1.
-   * Before: every session + every attendance record of the year.
+   * Cost per visit:
+   *   settings (cached) 0-1, student 1, summary 1, committee 1,
+   *   + about 1 read per session this student attended (needed for per-session hours).
    */
   const loadDashboardData = async () => {
     try {
@@ -116,29 +123,54 @@ export default function StudentDashboard() {
     }
   };
 
+  /**
+   * Same rules as the Attendance page:
+   *  - each session counts its OWN saved hours (old sessions = 2)
+   *  - only past/today non-cancelled sessions count
+   *  - today's unmarked sessions are not absent yet
+   *  - percentage = present hours / 40, capped at 100
+   */
   const calculateAttendanceStats = async (year: string, regno: string) => {
     try {
-      // Summary doc (1 read) = total non-cancelled sessions.
-      // COUNT aggregation (about 1 read) = sessions this student attended.
-      const [summary, presentSessions] = await Promise.all([
-        getSessionsSummary(year),
-        getStudentAttendanceCount(year, regno),
-      ]);
+      const today = getLocalDateString();
 
-      const totalSessions = getTotalSessionsFromSummary(summary);
-      const absentSessions = Math.max(0, totalSessions - presentSessions);
+      // Summary doc (1 read): which sessions exist + their hours
+      const summary = await getSessionsSummaryWithHours(year);
+      const heldDates = getSummaryDates(summary.dates).filter((d) => d <= today);
 
-      const presentHours = presentSessions * 3;
-      const totalHours = totalSessions * 3;
-      const absentHours = absentSessions * 3;
-      const percentage =
-        totalHours > 0 ? Math.min(100, (presentHours / totalHours) * 100) : 0;
+      // This student's records on those dates (~1 read per session attended)
+      const records = heldDates.length
+        ? await getStudentAttendanceByDates(year, regno, heldDates)
+        : [];
+
+      const attended: Record<string, Set<number>> = {};
+      records
+        .filter((r) => COUNTED_CATEGORIES.includes(r.markedCategory))
+        .forEach((r) => {
+          (attended[r.date] ||= new Set()).add(r.sessionNumber);
+        });
+
+      let presentHours = 0;
+      let absentHours = 0;
+
+      heldDates.forEach((date) => {
+        (summary.dates[date] || []).forEach((n) => {
+          const h = getHoursFromSummary(summary, date, n);
+          if (attended[date]?.has(n)) {
+            presentHours += h;
+          } else if (date !== today) {
+            absentHours += h;
+          }
+        });
+      });
+
+      const percentage = Math.min(100, (presentHours / TARGET_HOURS) * 100);
 
       setAttendanceStats({
         presentHours,
         absentHours,
-        totalHours,
-        percentage: parseFloat(percentage.toFixed(2)),
+        totalHours: presentHours + absentHours,
+        percentage: parseFloat(percentage.toFixed(1)),
       });
     } catch (error) {
       console.error('Failed to calculate attendance:', error);
