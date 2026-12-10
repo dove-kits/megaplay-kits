@@ -396,7 +396,7 @@ export default function StudentAttendancePage() {
                   {formatHours(stats.nonAcademicHours)}
                   <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-[10px] sm:text-xs text-amber-200/60">After 5:00 PM</p>
+                <p className="text-[10px] sm:text-xs text-amber-200/60">After 4:30 PM</p>
               </div>
 
               {/* Overall Percentage */}
