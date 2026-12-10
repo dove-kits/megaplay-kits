@@ -15,6 +15,8 @@ import {
   formatHours,
   formatTime12,
   NON_ACADEMIC_TARGET_HOURS,
+  NON_ACADEMIC_START,
+  isNonAcademicDay,
   SessionsSummaryDoc,
 } from '@/lib/services/sessionService';
 import { getStudentAttendanceByDates } from '@/lib/services/attendanceService';
@@ -73,7 +75,7 @@ export default function StudentAttendancePage() {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // From the summary doc (1 read): which dates / session numbers exist + their times
-  const [summary, setSummary] = useState<SessionsSummaryDoc>({ dates: {}, times: {} });
+  const [summary, setSummary] = useState<SessionsSummaryDoc>({ dates: {}, times: {}, nonAcademicDays: {} });
   // Session numbers this student attended, per date: { "2026-11-04": Set{1,3} }
   const [attendedByDate, setAttendedByDate] = useState<Record<string, Set<number>>>({});
 
@@ -177,7 +179,7 @@ export default function StudentAttendancePage() {
     let presentCount = 0;
     let presentHours = 0;     // before + after 5 PM
     let heldHours = 0;        // all sessions held so far (present + absent)
-    let nonAcademicHours = 0; // present hours after 5 PM
+    let nonAcademicHours = 0; // present non-academic hours (after the cutoff, or any time on a non-academic day)
 
     heldDates.forEach((date) => {
       const attended = attendedByDate[date];
@@ -396,7 +398,7 @@ export default function StudentAttendancePage() {
                   {formatHours(stats.nonAcademicHours)}
                   <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-[10px] sm:text-xs text-amber-200/60">After 4:30 PM</p>
+                <p className="text-[10px] sm:text-xs text-amber-200/60">After {formatTime12(NON_ACADEMIC_START)} + non-academic days</p>
               </div>
 
               {/* Overall Percentage */}
@@ -528,6 +530,11 @@ export default function StudentAttendancePage() {
                         <tr key={row.date} className="hover:bg-white/5 transition-colors">
                           <td className="px-3 sm:px-6 py-3 sm:py-4 font-medium text-white sticky left-0 bg-[#0a0a0f] z-10">
                             <div className="text-xs sm:text-sm whitespace-nowrap">{formatDate(row.date)}</div>
+                            {isNonAcademicDay(summary, row.date) && (
+                              <span className="inline-block mt-1 px-1.5 py-0.5 text-[10px] rounded-md bg-amber-500/15 text-amber-300 border border-amber-400/30 whitespace-nowrap font-normal">
+                                Non-academic day
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 sm:px-6 py-3 sm:py-4 text-xs sm:text-sm text-white/70">
                             {row.date === today ? 'Today' : getDayName(row.date)}
