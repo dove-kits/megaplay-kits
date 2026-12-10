@@ -17,6 +17,9 @@ import {
   checkSessionAttendance,
   createSingleSession,
   rebuildSessionsSummary,
+  getSessionsSummaryWithTimes,
+  setNonAcademicDay,
+  NonAcademicDaysMap,
   getSessionHoursBreakdown,
   isValidTimeRange,
   formatHours,
@@ -34,6 +37,10 @@ export default function ManageSessionsPage() {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
   const [onlyMissingTimes, setOnlyMissingTimes] = useState(false);
+
+  // Dates marked as fully non-academic (stored in the summary doc)
+  const [nonAcademicDays, setNonAcademicDays] = useState<NonAcademicDaysMap>({});
+  const [togglingDate, setTogglingDate] = useState<string | null>(null);
 
   // Edit states
   const [editingSession, setEditingSession] = useState<string | null>(null);
@@ -90,8 +97,12 @@ export default function ManageSessionsPage() {
 
   const loadSessions = async (year: string, force = false) => {
     try {
-      const allSessions = await getAllSessions(year, force);
+      const [allSessions, summary] = await Promise.all([
+        getAllSessions(year, force),
+        getSessionsSummaryWithTimes(year, force),
+      ]);
       setSessions(allSessions);
+      setNonAcademicDays(summary.nonAcademicDays || {});
     } catch (error) {
       console.error('Failed to load sessions:', error);
     }
@@ -126,6 +137,29 @@ export default function ManageSessionsPage() {
     }
   };
 
+  // Switch a whole date between academic (default) and non-academic
+  const handleToggleNonAcademicDay = async (date: string) => {
+    if (!currentYear) return;
+    const next = !nonAcademicDays[date];
+
+    setTogglingDate(date);
+    try {
+      await setNonAcademicDay(currentYear, date, next);
+      setNonAcademicDays((prev) => {
+        const copy = { ...prev };
+        if (next) copy[date] = true;
+        else delete copy[date];
+        return copy;
+      });
+    } catch (error) {
+      console.error('Failed to update non-academic day:', error);
+      alert('Failed to update the day. Please try again.');
+    } finally {
+      setTogglingDate(null);
+    }
+  };
+
+  const isNonAcadDay = (date: string) => nonAcademicDays[date] === true;
   const hasTimes = (s: Session) => getSessionHoursBreakdown(s).hasTimes;
   const missingTimesCount = sessions.filter((s) => s.status !== 'cancelled' && !hasTimes(s)).length;
 
@@ -346,10 +380,10 @@ export default function ManageSessionsPage() {
     }`;
 
   // Small line under the time inputs showing the computed hours
-  const HoursPreview = ({ start, end }: { start: string; end: string }) => {
+  const HoursPreview = ({ start, end, date }: { start: string; end: string; date: string }) => {
     if (!start || !end) return <p className="text-[11px] text-white/50">Enter start and end time</p>;
     if (!isValidTimeRange(start, end)) return <p className="text-[11px] text-red-300">End time must be after start time</p>;
-    const h = getSessionHoursBreakdown({ startTime: start, endTime: end });
+    const h = getSessionHoursBreakdown({ startTime: start, endTime: end }, isNonAcadDay(date));
     return (
       <p className="text-[11px] text-white/60">
         {formatHours(h.total)} hrs
@@ -487,10 +521,11 @@ export default function ManageSessionsPage() {
                     (a, b) => (a.sessionNumber || 0) - (b.sessionNumber || 0)
                   );
                   const isExpanded = expandedDate === date;
+                  const nonAcadDay = isNonAcadDay(date);
                   const activeSessions = dateSessions.filter((s) => s.status !== 'cancelled');
                   const dayHours = activeSessions.reduce(
                     (acc, s) => {
-                      const h = getSessionHoursBreakdown(s);
+                      const h = getSessionHoursBreakdown(s, nonAcadDay);
                       return { total: acc.total + h.total, nonAcademic: acc.nonAcademic + h.nonAcademic };
                     },
                     { total: 0, nonAcademic: 0 }
@@ -501,13 +536,16 @@ export default function ManageSessionsPage() {
                   return (
                     <div
                       key={`date-group-${date}`}
-                      className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl overflow-hidden"
+                      className={`bg-white/5 backdrop-blur-xl border rounded-2xl overflow-hidden ${
+                        nonAcadDay ? 'border-amber-400/40' : 'border-white/10'
+                      }`}
                     >
                       {/* Date Header */}
+                      <div className="flex flex-col sm:flex-row sm:items-center hover:bg-white/5 transition-all">
                       <button
                         onClick={() => setExpandedDate(isExpanded ? null : date)}
                         aria-expanded={isExpanded}
-                        className="w-full flex items-center justify-between px-4 sm:px-6 py-4 hover:bg-white/5 transition-all"
+                        className="flex-1 min-w-0 flex items-center justify-between px-4 sm:px-6 py-4"
                       >
                         <div className="flex items-center gap-3 min-w-0">
                           <div className="w-10 h-10 sm:w-12 sm:h-12 rounded-xl bg-purple-500/20 border border-purple-400/30 flex items-center justify-center flex-shrink-0">
@@ -530,6 +568,7 @@ export default function ManageSessionsPage() {
                               {dayHours.nonAcademic > 0 && (
                                 <span className="text-amber-300"> ({formatHours(dayHours.nonAcademic)} non-academic)</span>
                               )}
+                              {nonAcadDay && <span className="text-amber-300 font-medium"> • Non-academic day</span>}
                               {missingCount > 0 && <span className="text-amber-300"> • {missingCount} need time</span>}
                               {cancelledCount > 0 && <span className="text-red-300/80"> • {cancelledCount} cancelled</span>}
                             </p>
@@ -545,13 +584,43 @@ export default function ManageSessionsPage() {
                         </svg>
                       </button>
 
+                      {/* Academic / Non-academic day toggle */}
+                      <div className="flex items-center justify-between sm:justify-end gap-3 px-4 sm:px-0 sm:pr-6 pb-4 sm:pb-0 sm:pl-2 border-t sm:border-t-0 border-white/5 pt-3 sm:pt-0">
+                        <span className={`text-xs font-medium whitespace-nowrap ${nonAcadDay ? 'text-amber-300' : 'text-white/60'}`}>
+                          {nonAcadDay ? 'Non-academic day' : 'Academic day'}
+                        </span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={nonAcadDay}
+                          aria-label={`Mark ${date} as a non-academic day`}
+                          title={
+                            nonAcadDay
+                              ? 'All sessions on this day count as non-academic. Click to make it a normal academic day.'
+                              : 'Click to count every session on this day as non-academic.'
+                          }
+                          onClick={() => handleToggleNonAcademicDay(date)}
+                          disabled={togglingDate === date}
+                          className={`relative inline-flex h-7 w-12 flex-shrink-0 rounded-full border transition-colors disabled:opacity-50 ${
+                            nonAcadDay ? 'bg-amber-500 border-amber-400' : 'bg-white/10 border-white/20'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 h-[22px] w-[22px] rounded-full bg-white shadow transition-all ${
+                              nonAcadDay ? 'left-[22px]' : 'left-0.5'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                      </div>
+
                       {/* Sessions List */}
                       {isExpanded && (
                         <div className="border-t border-white/10 bg-black/20">
                           <div className="p-3 sm:p-4 space-y-3">
                             {dateSessions.map((session) => {
                               const isProcessing = processingSession === session.sessionId;
-                              const h = getSessionHoursBreakdown(session);
+                              const h = getSessionHoursBreakdown(session, nonAcadDay);
 
                               return (
                                 <div key={session.sessionId} className="bg-white/5 border border-white/10 rounded-xl p-4">
@@ -596,7 +665,7 @@ export default function ManageSessionsPage() {
                                           />
                                         </div>
                                       </div>
-                                      <HoursPreview start={editedStart} end={editedEnd} />
+                                      <HoursPreview start={editedStart} end={editedEnd} date={date} />
                                       <p className="text-[11px] text-white/50">
                                         Changing the time updates every student&apos;s hours for this session.
                                       </p>
@@ -751,7 +820,7 @@ export default function ManageSessionsPage() {
                                         />
                                       </div>
                                     </div>
-                                    <HoursPreview start={newStart} end={newEnd} />
+                                    <HoursPreview start={newStart} end={newEnd} date={date} />
                                     <div className="flex gap-2">
                                       <button
                                         onClick={handleAddSessionSave}
