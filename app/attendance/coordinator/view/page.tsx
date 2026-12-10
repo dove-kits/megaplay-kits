@@ -7,16 +7,19 @@ import Link from 'next/link';
 import Image from 'next/image';
 import { getAppSettings } from '@/lib/services/settingsService';
 import { getStudentByEmail, Student } from '@/lib/services/studentService';
-import { getAllSessions, getLocalDateString, Session } from '@/lib/services/sessionService';
+import {
+  getAllSessions,
+  getLocalDateString,
+  getSessionHours,
+  Session,
+} from '@/lib/services/sessionService';
 import { getStudentAttendance, AttendanceRecord } from '@/lib/services/attendanceService';
 
-// ---------- Rules ----------
-const HOURS_PER_SESSION = 2;   // every Present = 2 hours
-const TARGET_HOURS = 40;       // percentage is always out of 40 hours
+// Percentage is always out of this many hours
+const TARGET_HOURS = 40;
 // Which marked categories count as Present. Remove 'lab' to exclude lab sessions.
 const COUNTED_CATEGORIES: Array<'od' | 'scholarship' | 'lab'> = ['od', 'scholarship', 'lab'];
 
-// ---------- Types ----------
 type CellStatus = 'present' | 'absent' | 'pending' | 'none';
 
 interface Cell {
@@ -32,9 +35,6 @@ interface DateRow {
   heldHours: number;
 }
 
-type RangeFilter = 'all' | 'last7' | 'last30';
-
-// ---------- Helpers ----------
 const daysAgo = (n: number): string => {
   const d = new Date();
   d.setDate(d.getDate() - n);
@@ -44,18 +44,7 @@ const daysAgo = (n: number): string => {
 // Parse YYYY-MM-DD as a LOCAL date (new Date('YYYY-MM-DD') is UTC)
 const parseLocalDate = (s: string) => new Date(`${s}T00:00:00`);
 
-const formatDate = (s: string) =>
-  parseLocalDate(s).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-
-const getDayName = (s: string) =>
-  parseLocalDate(s).toLocaleDateString('en-IN', { weekday: 'short' });
-
-const getProgressTone = (pct: number) => {
-  if (pct >= 100) return { text: 'text-emerald-400', bar: 'from-emerald-400 to-teal-400', ring: 'border-emerald-500/30' };
-  if (pct >= 75) return { text: 'text-blue-400', bar: 'from-blue-400 to-indigo-400', ring: 'border-blue-500/30' };
-  if (pct >= 50) return { text: 'text-yellow-400', bar: 'from-yellow-400 to-amber-400', ring: 'border-yellow-500/30' };
-  return { text: 'text-red-400', bar: 'from-red-400 to-rose-400', ring: 'border-red-500/30' };
-};
+const formatHours = (h: number): string => (Number.isInteger(h) ? `${h}` : h.toFixed(1));
 
 export default function CoordinatorViewAttendancePage() {
   const { user, loading: authLoading, signOut } = useAuth();
@@ -70,10 +59,9 @@ export default function CoordinatorViewAttendancePage() {
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
   // Filters
-  const [rangeFilter, setRangeFilter] = useState<RangeFilter>('all');
+  const [dateFilter, setDateFilter] = useState<'all' | 'last7' | 'last30'>('all');
   const [searchDate, setSearchDate] = useState('');
 
-  // ---------- Load ----------
   const loadAttendanceData = useCallback(async () => {
     if (!user?.email) return;
 
@@ -92,21 +80,20 @@ export default function CoordinatorViewAttendancePage() {
 
       const profile = await getStudentByEmail(year, user.email);
       if (!profile) {
+        alert('Coordinator profile not found. Please complete onboarding first.');
         router.push('/attendance/coordinator/onboarding');
         return;
       }
       setCoordinator(profile);
 
-      // Only THIS coordinator's records (not the whole year), sessions from cache
+      // Only this coordinator's records; sessions (with their hours) from the 5-minute cache
       const [sessions, records] = await Promise.all([
         getAllSessions(year),
         getStudentAttendance(year, profile.regno),
       ]);
 
       setAllSessions(sessions.filter((s) => s.status !== 'cancelled'));
-      setAttendanceRecords(
-        records.filter((r) => COUNTED_CATEGORIES.includes(r.markedCategory))
-      );
+      setAttendanceRecords(records.filter((r) => COUNTED_CATEGORIES.includes(r.markedCategory)));
     } catch (err) {
       console.error('Failed to load attendance:', err);
       setError('Could not load your attendance. Check your connection and try again.');
@@ -138,7 +125,6 @@ export default function CoordinatorViewAttendancePage() {
     }
   };
 
-  // ---------- Calculation ----------
   const today = getLocalDateString();
 
   const { rows, maxSessionNumber, stats } = useMemo(() => {
@@ -159,6 +145,8 @@ export default function CoordinatorViewAttendancePage() {
     let presentCount = 0;
     let absentCount = 0;
     let pendingCount = 0;
+    let presentHours = 0;
+    let absentHours = 0;
 
     const dateRows: DateRow[] = Array.from(byDate.keys())
       .sort((a, b) => b.localeCompare(a)) // newest first
@@ -167,17 +155,20 @@ export default function CoordinatorViewAttendancePage() {
         let rowPresent = 0;
         let rowHeld = 0;
 
-        // Totals: every session counts once
+        // Totals: each session adds ITS OWN saved hours
         list.forEach((s) => {
+          const h = getSessionHours(s);
           if (presentBySession.has(s.sessionId)) {
             presentCount++;
-            rowPresent++;
-            rowHeld++;
+            presentHours += h;
+            rowPresent += h;
+            rowHeld += h;
           } else if (date === today) {
-            pendingCount++; // today, not marked yet -> not absent yet
+            pendingCount++; // today, not marked yet: not absent yet
           } else {
             absentCount++;
-            rowHeld++;
+            absentHours += h;
+            rowHeld += h;
           }
         });
 
@@ -191,35 +182,23 @@ export default function CoordinatorViewAttendancePage() {
           }
 
           const attended = atN.find((s) => presentBySession.has(s.sessionId));
-          const name = (attended || atN[0]).name || `Session ${n}`;
+          const s = attended || atN[0];
+          const label = `${s.name || `Session ${n}`} • ${formatHours(getSessionHours(s))} hrs`;
 
           if (attended) {
             const cat = presentBySession.get(attended.sessionId)?.markedCategory || '';
-            cells.push({
-              sessionNumber: n,
-              status: 'present',
-              title: `${name} • Present (${cat.toUpperCase()}) • +${HOURS_PER_SESSION} hrs`,
-            });
+            cells.push({ sessionNumber: n, status: 'present', title: `${label} • Present (${cat.toUpperCase()})` });
           } else if (date === today) {
-            cells.push({ sessionNumber: n, status: 'pending', title: `${name} • Not marked yet` });
+            cells.push({ sessionNumber: n, status: 'pending', title: `${label} • Not marked yet` });
           } else {
-            cells.push({ sessionNumber: n, status: 'absent', title: `${name} • Absent` });
+            cells.push({ sessionNumber: n, status: 'absent', title: `${label} • Absent` });
           }
         }
 
-        return {
-          date,
-          cells,
-          presentHours: rowPresent * HOURS_PER_SESSION,
-          heldHours: rowHeld * HOURS_PER_SESSION,
-        };
+        return { date, cells, presentHours: rowPresent, heldHours: rowHeld };
       });
 
-    const presentHours = presentCount * HOURS_PER_SESSION;
-    const absentHours = absentCount * HOURS_PER_SESSION;
-    const totalHours = presentHours + absentHours;
-    const rawPct = (presentHours / TARGET_HOURS) * 100;
-    const remainingHours = Math.max(TARGET_HOURS - presentHours, 0);
+    const pct = (presentHours / TARGET_HOURS) * 100;
 
     return {
       rows: dateRows,
@@ -230,45 +209,53 @@ export default function CoordinatorViewAttendancePage() {
         pendingCount,
         presentHours,
         absentHours,
-        totalHours,
-        percentage: Math.min(Math.round(rawPct), 100),
-        remainingHours,
-        sessionsToGo: Math.ceil(remainingHours / HOURS_PER_SESSION),
-        targetReached: presentHours >= TARGET_HOURS,
+        totalHours: presentHours + absentHours,
+        percentage: Math.min(parseFloat(pct.toFixed(1)), 100),
       },
     };
   }, [allSessions, attendanceRecords, today]);
 
-  const filteredRows = useMemo(() => {
+  const filteredAttendance = useMemo(() => {
     let list = rows;
     if (searchDate) list = list.filter((r) => r.date === searchDate);
-    if (rangeFilter === 'last7') {
+    if (dateFilter === 'last7') {
       const from = daysAgo(7);
       list = list.filter((r) => r.date >= from);
-    } else if (rangeFilter === 'last30') {
+    } else if (dateFilter === 'last30') {
       const from = daysAgo(30);
       list = list.filter((r) => r.date >= from);
     }
     return list;
-  }, [rows, searchDate, rangeFilter]);
+  }, [rows, searchDate, dateFilter]);
 
-  const tone = getProgressTone(stats.percentage);
+  const getPercentageColor = (percentage: number): string => {
+    if (percentage >= 90) return 'text-emerald-400';
+    if (percentage >= 75) return 'text-blue-400';
+    if (percentage >= 60) return 'text-yellow-400';
+    return 'text-red-400';
+  };
 
-  // ---------- Background ----------
-  const Background = () => (
-    <>
-      <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
-      <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
-      <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px]"></div>
-      <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px]"></div>
-    </>
-  );
+  const getBarColor = (percentage: number): string => {
+    if (percentage >= 90) return 'bg-emerald-400';
+    if (percentage >= 75) return 'bg-blue-400';
+    if (percentage >= 60) return 'bg-yellow-400';
+    return 'bg-red-400';
+  };
 
-  // ---------- Loading ----------
+  const formatDate = (dateStr: string): string =>
+    parseLocalDate(dateStr).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+
+  const getDayName = (dateStr: string): string =>
+    parseLocalDate(dateStr).toLocaleDateString('en-IN', { weekday: 'short' });
+
   if (authLoading || loading) {
     return (
       <div className="min-h-screen flex items-center justify-center relative overflow-hidden bg-[#000000]">
-        <Background />
+        <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
+        <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
+        <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px] animate-pulse"></div>
+        <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px] animate-pulse"></div>
+
         <div className="relative z-10 text-center">
           <div className="w-12 h-12 border-4 border-purple-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
           <p className="text-white">Loading attendance...</p>
@@ -277,17 +264,11 @@ export default function CoordinatorViewAttendancePage() {
     );
   }
 
-  // ---------- Error ----------
   if (error) {
     return (
       <div className="min-h-screen flex items-center justify-center relative overflow-hidden bg-[#000000] px-4">
-        <Background />
+        <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
         <div className="relative z-10 max-w-md w-full bg-white/5 backdrop-blur-xl border border-red-400/30 rounded-3xl p-8 text-center shadow-2xl">
-          <div className="w-14 h-14 mx-auto mb-4 rounded-2xl bg-red-500/20 flex items-center justify-center">
-            <svg className="w-7 h-7 text-red-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-            </svg>
-          </div>
           <p className="text-white font-semibold text-lg mb-2">Something went wrong</p>
           <p className="text-white/60 text-sm mb-6">{error}</p>
           <div className="flex gap-3 justify-center">
@@ -317,37 +298,42 @@ export default function CoordinatorViewAttendancePage() {
     );
   }
 
-  // ---------- Page ----------
   return (
     <div className="min-h-screen relative overflow-hidden bg-[#000000]">
-      <Background />
+      {/* Background System */}
+      <div className="fixed inset-0 bg-gradient-to-br from-[#0a0a0f] via-[#050508] to-[#000000]"></div>
+      <div className="fixed top-0 left-0 w-full h-full bg-[radial-gradient(ellipse_at_top,rgba(147,51,234,0.08),transparent_50%)]"></div>
+      <div className="fixed top-0 -left-40 w-[500px] h-[500px] bg-purple-500/12 rounded-full blur-[110px]"></div>
+      <div className="fixed bottom-0 -right-40 w-[500px] h-[500px] bg-pink-500/12 rounded-full blur-[110px]"></div>
       <div className="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[300px] h-[300px] bg-indigo-500/8 rounded-full blur-[90px]"></div>
 
       <div className="relative z-10">
         {/* Header */}
         <header className="bg-white/5 backdrop-blur-xl border-b border-white/10 sticky top-0 z-50">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 sm:py-4 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
+            <div className="flex items-center gap-3">
               <Link
                 href="/attendance/coordinator/dashboard"
                 aria-label="Back to dashboard"
-                className="w-10 h-10 flex-shrink-0 rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center transition-colors"
+                className="w-10 h-10 rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center transition-colors"
               >
                 <svg className="w-5 h-5 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 19l-7-7 7-7" />
                 </svg>
               </Link>
-              <Image src="/klo2.svg" alt="Logo" width={44} height={44} className="drop-shadow-2xl flex-shrink-0" />
-              <div className="min-w-0">
-                <h1 className="text-lg sm:text-2xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent truncate">
+              <div className="flex items-center justify-center">
+                <Image src="/klo2.svg" alt="Logo" width={50} height={50} className="drop-shadow-2xl" />
+              </div>
+              <div>
+                <h1 className="text-xl sm:text-2xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent">
                   My Attendance
                 </h1>
-                <p className="text-[11px] sm:text-xs text-purple-400 font-medium truncate">
+                <p className="text-xs text-purple-400 font-medium">
                   Year {currentYear || 'N/A'} • {coordinator.name}
                 </p>
               </div>
             </div>
-            <div className="flex items-center gap-3 sm:gap-4 flex-shrink-0">
+            <div className="flex items-center gap-3 sm:gap-4">
               <div className="text-right hidden sm:block">
                 <p className="text-sm font-medium text-white">{coordinator.regno}</p>
                 <p className="text-xs text-white/60">{coordinator.department}</p>
@@ -365,119 +351,97 @@ export default function CoordinatorViewAttendancePage() {
 
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10 animate-[fadeInUp_0.7s_ease-out]">
           <div className="space-y-6">
-            {/* Progress toward 40 hours */}
-            <div className={`bg-white/5 backdrop-blur-xl border ${tone.ring} rounded-3xl p-5 sm:p-8 shadow-2xl`}>
-              <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4 mb-5">
-                <div>
-                  <p className="text-xs text-white/60 uppercase tracking-wider font-medium mb-1">
-                    Attendance Progress
-                  </p>
-                  <div className="flex items-baseline gap-3">
-                    <span className={`text-5xl sm:text-6xl font-bold ${tone.text}`}>{stats.percentage}%</span>
-                    <span className="text-white/60 text-sm sm:text-base">
-                      {stats.presentHours} / {TARGET_HOURS} hrs
-                    </span>
-                  </div>
-                </div>
-                <div className="sm:text-right">
-                  {stats.targetReached ? (
-                    <span className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-emerald-200 text-sm font-semibold">
-                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 13l4 4L19 7" />
-                      </svg>
-                      {TARGET_HOURS}-hour target reached
-                    </span>
-                  ) : (
-                    <p className="text-sm text-white/80">
-                      <span className="font-semibold text-white">{stats.remainingHours} hrs</span> to go
-                      <span className="text-white/50">
-                        {' '}• {stats.sessionsToGo} more session{stats.sessionsToGo === 1 ? '' : 's'}
-                      </span>
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              <div
-                className="w-full h-3 sm:h-4 bg-white/10 rounded-full overflow-hidden"
-                role="progressbar"
-                aria-valuenow={stats.percentage}
-                aria-valuemin={0}
-                aria-valuemax={100}
-              >
-                <div
-                  className={`h-full bg-gradient-to-r ${tone.bar} rounded-full transition-all duration-700`}
-                  style={{ width: `${stats.percentage}%` }}
-                />
-              </div>
-              <p className="text-[11px] sm:text-xs text-white/50 mt-3">
-                Each session attended adds {HOURS_PER_SESSION} hours. Percentage is out of a fixed {TARGET_HOURS} hours.
-              </p>
-            </div>
-
-            {/* Hour cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-4">
+            {/* Statistics Cards */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
               {/* Present Hours */}
-              <div className="bg-white/5 backdrop-blur-xl border border-emerald-500/30 rounded-2xl p-5 sm:p-6 shadow-2xl">
+              <div className="bg-white/5 backdrop-blur-xl border border-emerald-500/30 rounded-2xl p-4 sm:p-6 shadow-2xl">
                 <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs text-emerald-300 uppercase tracking-wider font-medium">Present Hours</p>
-                  <svg className="w-5 h-5 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <p className="text-[10px] sm:text-xs text-emerald-300 uppercase tracking-wider font-medium">
+                    Present Hours
+                  </p>
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
                 </div>
-                <p className="text-3xl font-bold text-emerald-400 mb-1">
-                  {stats.presentHours}
-                  <span className="text-lg font-semibold ml-1">hrs</span>
+                <p className="text-2xl sm:text-3xl font-bold text-emerald-400 mb-1">
+                  {formatHours(stats.presentHours)}
+                  <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-xs text-white/60">
+                <p className="text-[10px] sm:text-xs text-white/60">
                   {stats.presentCount} session{stats.presentCount === 1 ? '' : 's'} attended
                 </p>
               </div>
 
               {/* Absent Hours */}
-              <div className="bg-white/5 backdrop-blur-xl border border-red-500/30 rounded-2xl p-5 sm:p-6 shadow-2xl">
+              <div className="bg-white/5 backdrop-blur-xl border border-red-500/30 rounded-2xl p-4 sm:p-6 shadow-2xl">
                 <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs text-red-300 uppercase tracking-wider font-medium">Absent Hours</p>
-                  <svg className="w-5 h-5 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <p className="text-[10px] sm:text-xs text-red-300 uppercase tracking-wider font-medium">
+                    Absent Hours
+                  </p>
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-red-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
                 </div>
-                <p className="text-3xl font-bold text-red-400 mb-1">
-                  {stats.absentHours}
-                  <span className="text-lg font-semibold ml-1">hrs</span>
+                <p className="text-2xl sm:text-3xl font-bold text-red-400 mb-1">
+                  {formatHours(stats.absentHours)}
+                  <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-xs text-white/60">
+                <p className="text-[10px] sm:text-xs text-white/60">
                   {stats.absentCount} session{stats.absentCount === 1 ? '' : 's'} missed
                 </p>
               </div>
 
               {/* Total Hours */}
-              <div className="bg-white/5 backdrop-blur-xl border border-blue-500/30 rounded-2xl p-5 sm:p-6 shadow-2xl">
+              <div className="bg-white/5 backdrop-blur-xl border border-blue-500/30 rounded-2xl p-4 sm:p-6 shadow-2xl">
                 <div className="flex items-center justify-between mb-2">
-                  <p className="text-xs text-blue-300 uppercase tracking-wider font-medium">Total Hours</p>
-                  <svg className="w-5 h-5 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <p className="text-[10px] sm:text-xs text-blue-300 uppercase tracking-wider font-medium">
+                    Total Hours
+                  </p>
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-blue-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
                   </svg>
                 </div>
-                <p className="text-3xl font-bold text-blue-400 mb-1">
-                  {stats.totalHours}
-                  <span className="text-lg font-semibold ml-1">hrs</span>
+                <p className="text-2xl sm:text-3xl font-bold text-blue-400 mb-1">
+                  {formatHours(stats.totalHours)}
+                  <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-xs text-white/60">
+                <p className="text-[10px] sm:text-xs text-white/60">
                   {stats.presentCount + stats.absentCount} sessions held
-                  {stats.pendingCount > 0 && (
-                    <span className="text-amber-300"> • {stats.pendingCount} pending today</span>
-                  )}
+                  {stats.pendingCount > 0 && <span className="text-amber-300"> • {stats.pendingCount} pending</span>}
+                </p>
+              </div>
+
+              {/* Percentage */}
+              <div className="bg-white/5 backdrop-blur-xl border border-purple-500/30 rounded-2xl p-4 sm:p-6 shadow-2xl">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-[10px] sm:text-xs text-purple-300 uppercase tracking-wider font-medium">
+                    Percentage
+                  </p>
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-purple-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
+                  </svg>
+                </div>
+                <p className={`text-2xl sm:text-3xl font-bold mb-1 ${getPercentageColor(stats.percentage)}`}>
+                  {stats.percentage}%
+                </p>
+                <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden mb-1.5">
+                  <div
+                    className={`h-full ${getBarColor(stats.percentage)} rounded-full transition-all duration-700`}
+                    style={{ width: `${stats.percentage}%` }}
+                  />
+                </div>
+                <p className="text-[10px] sm:text-xs text-white/60">
+                  {formatHours(stats.presentHours)} of {TARGET_HOURS} hrs
                 </p>
               </div>
             </div>
 
             {/* Filters */}
-            <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-5 sm:p-6 shadow-2xl">
+            <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-6 shadow-2xl">
               <div className="flex flex-col md:flex-row gap-4">
                 <div className="flex-1">
                   <label htmlFor="searchDate" className="block text-sm font-medium text-white mb-2">
-                    Find a date
+                    Search by Date
                   </label>
                   <div className="flex gap-2">
                     <input
@@ -486,7 +450,7 @@ export default function CoordinatorViewAttendancePage() {
                       value={searchDate}
                       max={today}
                       onChange={(e) => setSearchDate(e.target.value)}
-                      className="flex-1 bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 [&::-webkit-calendar-picker-indicator]:invert"
+                      className="flex-1 min-w-0 bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 [&::-webkit-calendar-picker-indicator]:invert"
                     />
                     {searchDate && (
                       <button
@@ -499,7 +463,7 @@ export default function CoordinatorViewAttendancePage() {
                   </div>
                 </div>
                 <div className="flex-1">
-                  <p className="block text-sm font-medium text-white mb-2">Date range</p>
+                  <p className="block text-sm font-medium text-white mb-2">Date Range</p>
                   <div className="flex gap-2">
                     {([
                       ['all', 'All', 'All'],
@@ -508,10 +472,10 @@ export default function CoordinatorViewAttendancePage() {
                     ] as const).map(([key, long, short]) => (
                       <button
                         key={key}
-                        onClick={() => setRangeFilter(key)}
-                        aria-pressed={rangeFilter === key}
+                        onClick={() => setDateFilter(key)}
+                        aria-pressed={dateFilter === key}
                         className={`flex-1 px-4 py-3 rounded-xl text-sm font-medium transition-all ${
-                          rangeFilter === key
+                          dateFilter === key
                             ? 'bg-purple-500/20 border border-purple-400/60 text-purple-100'
                             : 'bg-white/5 border border-white/20 text-white/80 hover:bg-white/10'
                         }`}
@@ -527,89 +491,57 @@ export default function CoordinatorViewAttendancePage() {
 
             {/* Attendance Grid */}
             <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl overflow-hidden shadow-2xl">
-              <div className="p-5 sm:p-6 border-b border-white/10 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-                <div>
-                  <h3 className="text-lg sm:text-xl font-bold text-white">My Attendance Records</h3>
-                  <p className="text-sm text-white/60 mt-1">Date-wise session history</p>
-                </div>
-                {/* Legend */}
-                <div className="flex flex-wrap items-center gap-3 text-xs text-white/70">
-                  <span className="flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold flex items-center justify-center">P</span>
-                    Present (+{HOURS_PER_SESSION}h)
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-md bg-red-500/20 border border-red-500/40 text-red-300 text-[10px] font-bold flex items-center justify-center">A</span>
-                    Absent
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-md bg-amber-500/15 border border-amber-400/40 text-amber-300 text-[10px] font-bold flex items-center justify-center">•</span>
-                    Pending
-                  </span>
-                  <span className="flex items-center gap-1.5">
-                    <span className="w-5 h-5 text-white/40 flex items-center justify-center">–</span>
-                    No session
-                  </span>
-                </div>
+              <div className="p-6 border-b border-white/10">
+                <h3 className="text-xl font-bold text-white">My Attendance Records</h3>
+                <p className="text-sm text-white/60 mt-1">
+                  Date-wise session attendance history
+                  <span className="text-amber-300/80"> • ● = not marked yet today</span>
+                </p>
               </div>
 
               <div className="overflow-x-auto">
-                {filteredRows.length === 0 ? (
+                {filteredAttendance.length === 0 ? (
                   <div className="p-12 text-center">
                     <svg className="w-16 h-16 text-white/30 mx-auto mb-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20 13V6a2 2 0 00-2-2H6a2 2 0 00-2 2v7m16 0v5a2 2 0 01-2 2H6a2 2 0 01-2-2v-5m16 0h-2.586a1 1 0 00-.707.293l-2.414 2.414a1 1 0 01-.707.293h-3.172a1 1 0 01-.707-.293l-2.414-2.414A1 1 0 006.586 13H4" />
                     </svg>
                     <p className="text-white/60 text-lg">
-                      {rows.length === 0 ? 'No sessions have been held yet' : 'No sessions match your filters'}
+                      {rows.length === 0 ? 'No sessions have been held yet' : 'No attendance records found'}
                     </p>
-                    {rows.length > 0 && (
-                      <button
-                        onClick={() => {
-                          setSearchDate('');
-                          setRangeFilter('all');
-                        }}
-                        className="mt-4 px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-sm rounded-xl transition-all"
-                      >
-                        Clear filters
-                      </button>
-                    )}
+                    <p className="text-white/40 text-sm mt-2">
+                      {rows.length === 0 ? 'Check back after your first session' : 'Try adjusting your filters'}
+                    </p>
                   </div>
                 ) : (
                   <table className="w-full">
                     <thead className="bg-black/20 border-b border-white/10">
                       <tr>
-                        <th className="px-4 sm:px-6 py-4 text-left text-sm font-semibold text-slate-200 sticky left-0 bg-[#0a0a0f] z-10">
+                        <th className="px-6 py-4 text-left text-sm font-semibold text-slate-200 sticky left-0 bg-[#0a0a0f] z-10">
                           Date
                         </th>
-                        {Array.from({ length: maxSessionNumber }, (_, i) => i + 1).map((n) => (
-                          <th key={n} className="px-3 sm:px-6 py-4 text-center text-sm font-semibold text-slate-200">
-                            <span className="hidden sm:inline">Session {n}</span>
-                            <span className="sm:hidden">S{n}</span>
+                        {Array.from({ length: maxSessionNumber }, (_, i) => i + 1).map((sessionNum) => (
+                          <th key={sessionNum} className="px-6 py-4 text-center text-sm font-semibold text-slate-200">
+                            <span className="hidden sm:inline">Session {sessionNum}</span>
+                            <span className="sm:hidden">S{sessionNum}</span>
                           </th>
                         ))}
-                        <th className="px-4 sm:px-6 py-4 text-right text-sm font-semibold text-slate-200">Hours</th>
+                        <th className="px-6 py-4 text-right text-sm font-semibold text-slate-200">Hours</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/5">
-                      {filteredRows.map((row) => (
+                      {filteredAttendance.map((row) => (
                         <tr key={row.date} className="hover:bg-white/5 transition-colors">
-                          <td className="px-4 sm:px-6 py-4 font-medium sticky left-0 bg-[#0a0a0f] z-10">
-                            <div className="text-sm text-white whitespace-nowrap flex items-center gap-2">
-                              {formatDate(row.date)}
-                              {row.date === today && (
-                                <span className="px-1.5 py-0.5 text-[10px] rounded-md bg-purple-500/20 text-purple-200 border border-purple-400/30">
-                                  Today
-                                </span>
-                              )}
+                          <td className="px-6 py-4 font-medium sticky left-0 bg-[#0a0a0f] z-10">
+                            <div className="text-sm text-white whitespace-nowrap">{formatDate(row.date)}</div>
+                            <div className="text-xs text-white/50 mt-0.5">
+                              {row.date === today ? 'Today' : getDayName(row.date)}
                             </div>
-                            <div className="text-xs text-white/50 mt-0.5">{getDayName(row.date)}</div>
                           </td>
-
                           {row.cells.map((cell) => (
-                            <td key={cell.sessionNumber} className="px-3 sm:px-6 py-4 text-center">
+                            <td key={cell.sessionNumber} className="px-6 py-4 text-center">
                               {cell.status === 'none' && (
-                                <span title={cell.title} className="inline-flex items-center justify-center w-10 h-10 text-white/30 text-2xl font-light">
-                                  –
+                                <span title={cell.title} className="inline-flex items-center justify-center w-10 h-10 text-white/40 text-2xl font-light">
+                                  -
                                 </span>
                               )}
                               {cell.status === 'present' && (
@@ -623,16 +555,15 @@ export default function CoordinatorViewAttendancePage() {
                                 </span>
                               )}
                               {cell.status === 'pending' && (
-                                <span title={cell.title} className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-300 font-bold text-lg">
-                                  •
+                                <span title={cell.title} className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/40 text-amber-300 text-base">
+                                  ●
                                 </span>
                               )}
                             </td>
                           ))}
-
-                          <td className="px-4 sm:px-6 py-4 text-right whitespace-nowrap">
-                            <span className="text-sm font-semibold text-emerald-300">{row.presentHours}</span>
-                            <span className="text-sm text-white/50"> / {row.heldHours} hrs</span>
+                          <td className="px-6 py-4 text-right whitespace-nowrap">
+                            <span className="text-sm font-semibold text-emerald-300">{formatHours(row.presentHours)}</span>
+                            <span className="text-sm text-white/50"> / {formatHours(row.heldHours)} hrs</span>
                           </td>
                         </tr>
                       ))}
