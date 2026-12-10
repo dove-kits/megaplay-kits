@@ -11,6 +11,9 @@ import {
   getAllSessions,
   getLocalDateString,
   getSessionHoursBreakdown,
+  getSessionsSummaryWithTimes,
+  NonAcademicDaysMap,
+  NON_ACADEMIC_START,
   formatHours,
   formatTime12,
   NON_ACADEMIC_TARGET_HOURS,
@@ -34,6 +37,7 @@ interface DateRow {
   cells: Cell[];
   presentHours: number;
   heldHours: number;
+  nonAcademicDay: boolean;
 }
 
 const daysAgo = (n: number): string => {
@@ -68,6 +72,7 @@ export default function CoordinatorViewAttendancePage() {
   const [currentYear, setCurrentYear] = useState<string | null>(null);
   const [coordinator, setCoordinator] = useState<Student | null>(null);
   const [allSessions, setAllSessions] = useState<Session[]>([]);
+  const [nonAcademicDays, setNonAcademicDays] = useState<NonAcademicDaysMap>({});
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
@@ -99,12 +104,15 @@ export default function CoordinatorViewAttendancePage() {
       }
       setCoordinator(profile);
 
-      // Only this coordinator's records; sessions (with their times) from the 5-minute cache
-      const [sessions, records] = await Promise.all([
+      // Only this coordinator's records; sessions (with their times) from the 5-minute cache;
+      // summary doc (1 read) for the non-academic day flags
+      const [sessions, records, summary] = await Promise.all([
         getAllSessions(year),
         getStudentAttendance(year, profile.regno),
+        getSessionsSummaryWithTimes(year),
       ]);
 
+      setNonAcademicDays(summary.nonAcademicDays || {});
       setAllSessions(sessions.filter((s) => s.status !== 'cancelled'));
       setAttendanceRecords(records.filter((r) => COUNTED_CATEGORIES.includes(r.markedCategory)));
     } catch (err) {
@@ -158,17 +166,18 @@ export default function CoordinatorViewAttendancePage() {
     let presentCount = 0;
     let presentHours = 0;        // before + after 5 PM
     let heldHours = 0;           // all sessions held so far (present + absent)
-    let nonAcademicHours = 0;    // present hours after 5 PM
+    let nonAcademicHours = 0;    // present non-academic hours (after the cutoff, or any time on a non-academic day)
 
     const dateRows: DateRow[] = Array.from(byDate.keys())
       .sort((a, b) => b.localeCompare(a)) // newest first
       .map((date) => {
         const list = byDate.get(date)!;
+        const nonAcadDay = nonAcademicDays[date] === true;
         let rowPresent = 0;
         let rowHeld = 0;
 
         list.forEach((s) => {
-          const h = getSessionHoursBreakdown(s);
+          const h = getSessionHoursBreakdown(s, nonAcadDay);
           if (presentBySession.has(s.sessionId)) {
             presentCount++;
             presentHours += h.total;
@@ -193,7 +202,7 @@ export default function CoordinatorViewAttendancePage() {
 
           const attended = atN.find((s) => presentBySession.has(s.sessionId));
           const s = attended || atN[0];
-          const h = getSessionHoursBreakdown(s);
+          const h = getSessionHoursBreakdown(s, nonAcadDay);
           const timeLabel = h.hasTimes
             ? `${formatTime12(s.startTime)}–${formatTime12(s.endTime)} • ${formatHours(h.total)} hrs` +
               (h.nonAcademic > 0 ? ` (${formatHours(h.nonAcademic)} non-academic)` : '')
@@ -210,7 +219,7 @@ export default function CoordinatorViewAttendancePage() {
           }
         }
 
-        return { date, cells, presentHours: rowPresent, heldHours: rowHeld };
+        return { date, cells, presentHours: rowPresent, heldHours: rowHeld, nonAcademicDay: nonAcadDay };
       });
 
     const overall = heldHours > 0 ? (presentHours / heldHours) * 100 : 0;
@@ -228,7 +237,7 @@ export default function CoordinatorViewAttendancePage() {
         nonAcademicPercentage: Math.min(parseFloat(nonAcademic.toFixed(1)), 100),
       },
     };
-  }, [allSessions, attendanceRecords, today]);
+  }, [allSessions, attendanceRecords, nonAcademicDays, today]);
 
   const filteredAttendance = useMemo(() => {
     let list = rows;
@@ -387,7 +396,7 @@ export default function CoordinatorViewAttendancePage() {
                   {formatHours(stats.nonAcademicHours)}
                   <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-[10px] sm:text-xs text-white/60">After 4:30 PM</p>
+                <p className="text-[10px] sm:text-xs text-white/60">After {formatTime12(NON_ACADEMIC_START)} + non-academic days</p>
               </div>
 
               {/* Overall Percentage */}
@@ -539,6 +548,11 @@ export default function CoordinatorViewAttendancePage() {
                             <div className="text-xs text-white/50 mt-0.5">
                               {row.date === today ? 'Today' : getDayName(row.date)}
                             </div>
+                            {row.nonAcademicDay && (
+                              <span className="inline-block mt-1 px-1.5 py-0.5 text-[10px] rounded-md bg-amber-500/15 text-amber-300 border border-amber-400/30 whitespace-nowrap">
+                                Non-academic day
+                              </span>
+                            )}
                           </td>
                           {row.cells.map((cell) => (
                             <td key={cell.sessionNumber} className="px-6 py-4 text-center">
