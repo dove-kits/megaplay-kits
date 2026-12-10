@@ -10,16 +10,18 @@ import {
   createSessions,
   getSessionsByDate,
   getLocalDateString,
-  DEFAULT_SESSION_HOURS,
+  getSessionHoursBreakdown,
+  isValidTimeRange,
+  formatHours,
+  formatTime12,
+  NON_ACADEMIC_START,
 } from '@/lib/services/sessionService';
-
-const MIN_HOURS = 0.5;
-const MAX_HOURS = 12;
 
 interface SessionInput {
   sessionNumber: number;
   name: string;
-  hours: string; // kept as text while typing so decimals like 1.5 work
+  startTime: string; // "HH:MM" from <input type="time">
+  endTime: string;
 }
 
 interface SuccessModalProps {
@@ -27,6 +29,7 @@ interface SuccessModalProps {
   onClose: () => void;
   sessionCount: number;
   totalHours: number;
+  nonAcademicHours: number;
   date: string;
 }
 
@@ -38,20 +41,7 @@ interface WarningModalProps {
   date: string;
 }
 
-const parseHours = (v: string | number): number => {
-  const n = typeof v === 'number' ? v : parseFloat(v);
-  return Number.isFinite(n) ? n : NaN;
-};
-
-const isValidHours = (v: string | number): boolean => {
-  const n = parseHours(v);
-  return n >= MIN_HOURS && n <= MAX_HOURS;
-};
-
-const formatHours = (h: number): string =>
-  Number.isInteger(h) ? `${h}` : h.toFixed(1);
-
-const SuccessModal = ({ isOpen, onClose, sessionCount, totalHours, date }: SuccessModalProps) => {
+const SuccessModal = ({ isOpen, onClose, sessionCount, totalHours, nonAcademicHours, date }: SuccessModalProps) => {
   if (!isOpen) return null;
 
   return (
@@ -72,9 +62,14 @@ const SuccessModal = ({ isOpen, onClose, sessionCount, totalHours, date }: Succe
         </h2>
 
         <p className="text-center text-white/80 mb-6">
-          Successfully created{' '}
-          <span className="font-semibold text-purple-300">{sessionCount} session(s)</span>{' '}
-          (<span className="font-semibold text-purple-300">{formatHours(totalHours)} hrs</span>) for{' '}
+          Successfully created <span className="font-semibold text-purple-300">{sessionCount} session(s)</span>{' '}
+          (<span className="font-semibold text-purple-300">{formatHours(totalHours)} hrs</span>
+          {nonAcademicHours > 0 && (
+            <>
+              , <span className="font-semibold text-amber-300">{formatHours(nonAcademicHours)} non-academic</span>
+            </>
+          )}
+          ) for{' '}
           <span className="font-semibold text-purple-300">
             {new Date(date + 'T00:00:00').toLocaleDateString('en-US', {
               month: 'short',
@@ -162,7 +157,6 @@ export default function CreateSessionsPage() {
   const [loading, setLoading] = useState(true);
   const [selectedDate, setSelectedDate] = useState('');
   const [sessionCount, setSessionCount] = useState<number | string>(1);
-  const [defaultHours, setDefaultHours] = useState<string>(String(DEFAULT_SESSION_HOURS));
   const [sessionInputs, setSessionInputs] = useState<SessionInput[]>([]);
   const [isGenerated, setIsGenerated] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -171,9 +165,13 @@ export default function CreateSessionsPage() {
   const [showWarningModal, setShowWarningModal] = useState(false);
   const [existingSessionsCount, setExistingSessionsCount] = useState(0);
 
-  const totalHours = sessionInputs.reduce(
-    (sum, s) => sum + (isValidHours(s.hours) ? parseHours(s.hours) : 0),
-    0
+  // Totals for the day (only sessions with valid times count)
+  const dayTotals = sessionInputs.reduce(
+    (acc, s) => {
+      const h = getSessionHoursBreakdown(s);
+      return { total: acc.total + h.total, nonAcademic: acc.nonAcademic + h.nonAcademic };
+    },
+    { total: 0, nonAcademic: 0 }
   );
 
   useEffect(() => {
@@ -259,31 +257,24 @@ export default function CreateSessionsPage() {
       return;
     }
 
-    if (!isValidHours(defaultHours)) {
-      setError(`Hours per session must be between ${MIN_HOURS} and ${MAX_HOURS}`);
-      return;
-    }
-
-    const hours = String(parseHours(defaultHours));
     const inputs: SessionInput[] = [];
     for (let i = 1; i <= count; i++) {
-      inputs.push({ sessionNumber: i, name: `Session ${i}`, hours });
+      inputs.push({ sessionNumber: i, name: `Session ${i}`, startTime: '', endTime: '' });
     }
 
     setSessionInputs(inputs);
     setIsGenerated(true);
   };
 
-  const handleSessionNameChange = (index: number, newName: string) => {
-    setSessionInputs((prev) =>
-      prev.map((input, i) => (i === index ? { ...input, name: newName } : input))
-    );
-  };
-
-  const handleSessionHoursChange = (index: number, newHours: string) => {
-    setSessionInputs((prev) =>
-      prev.map((input, i) => (i === index ? { ...input, hours: newHours } : input))
-    );
+  const updateInput = (index: number, patch: Partial<SessionInput>) => {
+    setSessionInputs((prev) => {
+      const next = prev.map((input, i) => (i === index ? { ...input, ...patch } : input));
+      // Convenience: when an end time is set, pre-fill the next session's empty start time
+      if (patch.endTime && next[index + 1] && !next[index + 1].startTime) {
+        next[index + 1] = { ...next[index + 1], startTime: patch.endTime };
+      }
+      return next;
+    });
   };
 
   const handleSaveSessions = async () => {
@@ -294,9 +285,15 @@ export default function CreateSessionsPage() {
       return;
     }
 
-    const badHours = sessionInputs.find((s) => !isValidHours(s.hours));
-    if (badHours) {
-      setError(`Session ${badHours.sessionNumber}: hours must be between ${MIN_HOURS} and ${MAX_HOURS}`);
+    const missingTime = sessionInputs.find((s) => !s.startTime || !s.endTime);
+    if (missingTime) {
+      setError(`Session ${missingTime.sessionNumber}: please enter a start and end time`);
+      return;
+    }
+
+    const badRange = sessionInputs.find((s) => !isValidTimeRange(s.startTime, s.endTime));
+    if (badRange) {
+      setError(`Session ${badRange.sessionNumber}: end time must be after start time`);
       return;
     }
 
@@ -311,7 +308,7 @@ export default function CreateSessionsPage() {
       await createSessions(
         currentYear,
         selectedDate,
-        sessionInputs.map((s) => ({ name: s.name.trim(), hours: parseHours(s.hours) })),
+        sessionInputs.map((s) => ({ name: s.name.trim(), startTime: s.startTime, endTime: s.endTime })),
         user.email
       );
 
@@ -357,6 +354,11 @@ export default function CreateSessionsPage() {
     );
   }
 
+  const timeInputClass = (invalid: boolean) =>
+    `w-full bg-white/5 border rounded-2xl px-3 sm:px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 [color-scheme:dark] ${
+      invalid ? 'border-red-400/60' : 'border-white/20'
+    }`;
+
   return (
     <div className="min-h-screen relative overflow-hidden bg-[#000000]">
       {/* Background System */}
@@ -370,7 +372,8 @@ export default function CreateSessionsPage() {
         isOpen={showSuccessModal}
         onClose={handleModalClose}
         sessionCount={sessionInputs.length}
-        totalHours={totalHours}
+        totalHours={dayTotals.total}
+        nonAcademicHours={dayTotals.nonAcademic}
         date={selectedDate}
       />
 
@@ -399,22 +402,14 @@ export default function CreateSessionsPage() {
                 </button>
 
                 <div className="flex items-center justify-center flex-shrink-0">
-                  <Image
-                    src="/klo2.svg"
-                    alt="Logo"
-                    width={40}
-                    height={40}
-                    className="drop-shadow-2xl sm:w-[55px] sm:h-[55px]"
-                  />
+                  <Image src="/klo2.svg" alt="Logo" width={40} height={40} className="drop-shadow-2xl sm:w-[55px] sm:h-[55px]" />
                 </div>
 
                 <div className="min-w-0 flex-1">
                   <h1 className="text-base sm:text-xl md:text-2xl font-bold bg-gradient-to-r from-white to-slate-200 bg-clip-text text-transparent truncate">
                     Create Sessions
                   </h1>
-                  <p className="text-[10px] sm:text-xs text-purple-400 font-medium">
-                    Year {currentYear || 'N/A'}
-                  </p>
+                  <p className="text-[10px] sm:text-xs text-purple-400 font-medium">Year {currentYear || 'N/A'}</p>
                 </div>
               </div>
 
@@ -430,7 +425,7 @@ export default function CreateSessionsPage() {
         {/* Main Content */}
         <main className="max-w-3xl mx-auto px-4 sm:px-6 py-6 sm:py-10 animate-[fadeInUp_0.7s_ease-out]">
           {!isGenerated ? (
-            // Step 1: Date, count and hours
+            // Step 1: Date and count
             <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl">
               <h2 className="text-xl sm:text-2xl font-semibold text-white mb-6">Session Details</h2>
 
@@ -451,11 +446,9 @@ export default function CreateSessionsPage() {
                     type="date"
                     value={selectedDate}
                     onChange={(e) => handleDateChange(e.target.value)}
-                    className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 [&::-webkit-calendar-picker-indicator]:invert"
+                    className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 [color-scheme:dark]"
                   />
-                  <p className="text-xs text-white/60 mt-2">
-                    Select the date for which you want to create sessions
-                  </p>
+                  <p className="text-xs text-white/60 mt-2">Select the date for which you want to create sessions</p>
                 </div>
 
                 {/* Session Count */}
@@ -486,35 +479,6 @@ export default function CreateSessionsPage() {
                   </p>
                 </div>
 
-                {/* Hours per Session */}
-                <div>
-                  <label htmlFor="hours" className="block text-sm font-medium text-white mb-2">
-                    Hours per Session <span className="text-red-400">*</span>
-                  </label>
-                  <div className="relative">
-                    <input
-                      id="hours"
-                      type="number"
-                      inputMode="decimal"
-                      min={MIN_HOURS}
-                      max={MAX_HOURS}
-                      step="0.5"
-                      value={defaultHours}
-                      onChange={(e) => setDefaultHours(e.target.value)}
-                      className={`w-full bg-white/5 border rounded-2xl px-4 py-3 pr-14 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 ${
-                        defaultHours !== '' && !isValidHours(defaultHours) ? 'border-red-400/60' : 'border-white/20'
-                      }`}
-                    />
-                    <span className="absolute right-4 top-1/2 -translate-y-1/2 text-sm text-white/50 pointer-events-none">
-                      hrs
-                    </span>
-                  </div>
-                  <p className="text-xs text-white/60 mt-2">
-                    Hours credited to a student for attending each session (default {DEFAULT_SESSION_HOURS}). You can
-                    change individual sessions in the next step.
-                  </p>
-                </div>
-
                 <button
                   onClick={handleGenerateSessions}
                   disabled={!selectedDate}
@@ -525,7 +489,7 @@ export default function CreateSessionsPage() {
               </div>
             </div>
           ) : (
-            // Step 2: Edit names and hours
+            // Step 2: Names + start/end times
             <div className="space-y-6">
               {/* Info Card */}
               <div className="bg-purple-500/10 backdrop-blur-xl border border-purple-400/20 rounded-3xl p-5 sm:p-6">
@@ -538,8 +502,7 @@ export default function CreateSessionsPage() {
                   <div>
                     <h3 className="text-lg font-semibold text-purple-200 mb-1">Review & Edit Sessions</h3>
                     <p className="text-sm text-purple-300/80">
-                      Creating {sessionInputs.length} session(s) •{' '}
-                      <strong>{formatHours(totalHours)} hrs total</strong> for{' '}
+                      Creating {sessionInputs.length} session(s) for{' '}
                       <strong>
                         {new Date(selectedDate + 'T00:00:00').toLocaleDateString('en-US', {
                           weekday: 'long',
@@ -548,8 +511,17 @@ export default function CreateSessionsPage() {
                           day: 'numeric',
                         })}
                       </strong>
-                      . You can edit names and hours below before saving.
+                      . Hours are worked out from the start and end time. Time after{' '}
+                      <strong>{formatTime12(NON_ACADEMIC_START)}</strong> counts as non-academic.
                     </p>
+                    {dayTotals.total > 0 && (
+                      <p className="text-sm text-white mt-2">
+                        Total: <strong>{formatHours(dayTotals.total)} hrs</strong>
+                        {dayTotals.nonAcademic > 0 && (
+                          <span className="text-amber-300"> • {formatHours(dayTotals.nonAcademic)} hrs non-academic</span>
+                        )}
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -561,45 +533,69 @@ export default function CreateSessionsPage() {
               )}
 
               {/* Session Inputs */}
-              <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-6 sm:p-8 shadow-2xl">
+              <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-3xl p-5 sm:p-8 shadow-2xl">
                 <h2 className="text-xl sm:text-2xl font-semibold text-white mb-6">Edit Sessions</h2>
 
-                <div className="space-y-4">
+                <div className="space-y-5">
                   {sessionInputs.map((session, index) => {
-                    const hoursInvalid = !isValidHours(session.hours);
+                    const bothSet = !!session.startTime && !!session.endTime;
+                    const rangeInvalid = bothSet && !isValidTimeRange(session.startTime, session.endTime);
+                    const h = getSessionHoursBreakdown(session);
+
                     return (
-                      <div key={session.sessionNumber}>
+                      <div key={session.sessionNumber} className="bg-white/5 border border-white/10 rounded-2xl p-4">
                         <label className="block text-sm font-medium text-white mb-2">
                           Session {session.sessionNumber} <span className="text-red-400">*</span>
                         </label>
-                        <div className="flex gap-3">
-                          <input
-                            type="text"
-                            value={session.name}
-                            onChange={(e) => handleSessionNameChange(index, e.target.value)}
-                            placeholder="e.g., Morning Practice"
-                            aria-label={`Session ${session.sessionNumber} name`}
-                            className="flex-1 min-w-0 bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-purple-500"
-                          />
-                          <div className="relative w-24 sm:w-28 flex-shrink-0">
+                        <input
+                          type="text"
+                          value={session.name}
+                          onChange={(e) => updateInput(index, { name: e.target.value })}
+                          placeholder="e.g., Morning Practice"
+                          aria-label={`Session ${session.sessionNumber} name`}
+                          className="w-full bg-white/5 border border-white/20 rounded-2xl px-4 py-3 text-white placeholder-white/40 focus:outline-none focus:ring-2 focus:ring-purple-500 mb-3"
+                        />
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs text-white/60 mb-1">Start time</label>
                             <input
-                              type="number"
-                              inputMode="decimal"
-                              min={MIN_HOURS}
-                              max={MAX_HOURS}
-                              step="0.5"
-                              value={session.hours}
-                              onChange={(e) => handleSessionHoursChange(index, e.target.value)}
-                              aria-label={`Session ${session.sessionNumber} hours`}
-                              className={`w-full bg-white/5 border rounded-2xl pl-3 pr-10 py-3 text-white focus:outline-none focus:ring-2 focus:ring-purple-500 ${
-                                hoursInvalid ? 'border-red-400/60' : 'border-white/20'
-                              }`}
+                              type="time"
+                              value={session.startTime}
+                              onChange={(e) => updateInput(index, { startTime: e.target.value })}
+                              aria-label={`Session ${session.sessionNumber} start time`}
+                              className={timeInputClass(rangeInvalid)}
                             />
-                            <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs text-white/50 pointer-events-none">
-                              hrs
-                            </span>
+                          </div>
+                          <div>
+                            <label className="block text-xs text-white/60 mb-1">End time</label>
+                            <input
+                              type="time"
+                              value={session.endTime}
+                              onChange={(e) => updateInput(index, { endTime: e.target.value })}
+                              aria-label={`Session ${session.sessionNumber} end time`}
+                              className={timeInputClass(rangeInvalid)}
+                            />
                           </div>
                         </div>
+
+                        <p className={`text-xs mt-2 ${rangeInvalid ? 'text-red-300' : 'text-white/60'}`}>
+                          {rangeInvalid
+                            ? 'End time must be after start time'
+                            : h.hasTimes
+                              ? (
+                                <>
+                                  {formatHours(h.total)} hrs
+                                  {h.nonAcademic > 0 && (
+                                    <span className="text-amber-300">
+                                      {' '}• {formatHours(h.nonAcademic)} hrs non-academic
+                                      {h.academic > 0 && <> + {formatHours(h.academic)} hrs academic</>}
+                                    </span>
+                                  )}
+                                </>
+                              )
+                              : 'Enter start and end time'}
+                        </p>
                       </div>
                     );
                   })}
