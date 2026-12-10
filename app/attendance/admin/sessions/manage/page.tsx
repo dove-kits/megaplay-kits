@@ -10,34 +10,18 @@ import {
   getAllSessions,
   Session,
   updateSessionName,
-  updateSessionHours,
+  updateSessionTimes,
   deleteSession,
   cancelSession,
   reactivateSession,
   checkSessionAttendance,
   createSingleSession,
   rebuildSessionsSummary,
-  getSessionHours,
-  DEFAULT_SESSION_HOURS,
-  MIN_SESSION_HOURS,
-  MAX_SESSION_HOURS,
+  getSessionHoursBreakdown,
+  isValidTimeRange,
+  formatHours,
+  formatTime12,
 } from '@/lib/services/sessionService';
-
-const parseHours = (v: string): number => {
-  const n = parseFloat(v);
-  return Number.isFinite(n) ? n : NaN;
-};
-
-const isValidHours = (v: string): boolean => {
-  const n = parseHours(v);
-  return n >= MIN_SESSION_HOURS && n <= MAX_SESSION_HOURS;
-};
-
-const formatHours = (h: number): string => (Number.isInteger(h) ? `${h}` : h.toFixed(1));
-
-/** Old sessions were created before hours existed. */
-const hasStoredHours = (s: Session): boolean =>
-  typeof s.hours === 'number' && Number.isFinite(s.hours) && s.hours > 0;
 
 export default function ManageSessionsPage() {
   const { user, loading: authLoading } = useAuth();
@@ -49,17 +33,20 @@ export default function ManageSessionsPage() {
   const [syncing, setSyncing] = useState(false);
   const [sessions, setSessions] = useState<Session[]>([]);
   const [expandedDate, setExpandedDate] = useState<string | null>(null);
+  const [onlyMissingTimes, setOnlyMissingTimes] = useState(false);
 
   // Edit states
   const [editingSession, setEditingSession] = useState<string | null>(null);
   const [editedName, setEditedName] = useState('');
-  const [editedHours, setEditedHours] = useState('');
+  const [editedStart, setEditedStart] = useState('');
+  const [editedEnd, setEditedEnd] = useState('');
   const [processingSession, setProcessingSession] = useState<string | null>(null);
 
   // Add session states
   const [addingToDate, setAddingToDate] = useState<string | null>(null);
   const [newSessionName, setNewSessionName] = useState('');
-  const [newSessionHours, setNewSessionHours] = useState(String(DEFAULT_SESSION_HOURS));
+  const [newStart, setNewStart] = useState('');
+  const [newEnd, setNewEnd] = useState('');
   const [addingSession, setAddingSession] = useState(false);
 
   useEffect(() => {
@@ -118,8 +105,7 @@ export default function ManageSessionsPage() {
     setRefreshing(false);
   };
 
-  // Rebuild the summary doc from all session docs (fixes years created before
-  // the summary existed and fills in hours for old sessions)
+  // Rebuild the summary doc from all session docs
   const handleSyncSummary = async () => {
     if (!currentYear) return;
     const ok = confirm(
@@ -140,13 +126,20 @@ export default function ManageSessionsPage() {
     }
   };
 
-  const sessionsByDate = sessions.reduce((acc, session) => {
+  const hasTimes = (s: Session) => getSessionHoursBreakdown(s).hasTimes;
+  const missingTimesCount = sessions.filter((s) => s.status !== 'cancelled' && !hasTimes(s)).length;
+
+  const visibleSessions = onlyMissingTimes
+    ? sessions.filter((s) => s.status !== 'cancelled' && !hasTimes(s))
+    : sessions;
+
+  const sessionsByDate = visibleSessions.reduce((acc, session) => {
     if (!acc[session.date]) acc[session.date] = [];
     acc[session.date].push(session);
     return acc;
   }, {} as Record<string, Session[]>);
 
-  // Next session number for a date, computed from the sessions already in state
+  // Next session number for a date (from ALL sessions, not just the filtered ones)
   const getNextSessionNumber = (date: string) =>
     Math.max(0, ...sessions.filter((s) => s.date === date).map((s) => s.sessionNumber || 0)) + 1;
 
@@ -157,13 +150,15 @@ export default function ManageSessionsPage() {
   const handleEditStart = (session: Session) => {
     setEditingSession(session.sessionId);
     setEditedName(session.name);
-    setEditedHours(String(getSessionHours(session)));
+    setEditedStart(session.startTime || '');
+    setEditedEnd(session.endTime || '');
   };
 
   const handleEditCancel = () => {
     setEditingSession(null);
     setEditedName('');
-    setEditedHours('');
+    setEditedStart('');
+    setEditedEnd('');
   };
 
   const handleEditSave = async (session: Session) => {
@@ -174,17 +169,19 @@ export default function ManageSessionsPage() {
       alert('Session name cannot be empty');
       return;
     }
-    if (!isValidHours(editedHours)) {
-      alert(`Hours must be between ${MIN_SESSION_HOURS} and ${MAX_SESSION_HOURS}`);
+    if (!editedStart || !editedEnd) {
+      alert('Please enter a start and end time');
+      return;
+    }
+    if (!isValidTimeRange(editedStart, editedEnd)) {
+      alert('End time must be after start time');
       return;
     }
 
-    const newHours = parseHours(editedHours);
     const nameChanged = trimmed !== session.name;
-    // Old sessions: also write hours if they have none stored yet
-    const hoursChanged = newHours !== getSessionHours(session) || !hasStoredHours(session);
+    const timesChanged = editedStart !== session.startTime || editedEnd !== session.endTime;
 
-    if (!nameChanged && !hoursChanged) {
+    if (!nameChanged && !timesChanged) {
       handleEditCancel();
       return;
     }
@@ -194,13 +191,15 @@ export default function ManageSessionsPage() {
       if (nameChanged) {
         await updateSessionName(currentYear, session.sessionId, trimmed);
       }
-      if (hoursChanged) {
-        await updateSessionHours(currentYear, session.sessionId, newHours, hint(session));
+      if (timesChanged) {
+        await updateSessionTimes(currentYear, session.sessionId, editedStart, editedEnd, hint(session));
       }
 
       setSessions((prev) =>
         prev.map((s) =>
-          s.sessionId === session.sessionId ? { ...s, name: trimmed, hours: newHours } : s
+          s.sessionId === session.sessionId
+            ? { ...s, name: trimmed, startTime: editedStart, endTime: editedEnd }
+            : s
         )
       );
       handleEditCancel();
@@ -278,20 +277,28 @@ export default function ManageSessionsPage() {
   const handleAddSessionStart = (date: string) => {
     setAddingToDate(date);
     setNewSessionName(`New Session ${getNextSessionNumber(date)}`);
-    setNewSessionHours(String(DEFAULT_SESSION_HOURS));
+    // Pre-fill start with the latest end time on that date
+    const lastEnd = sessions
+      .filter((s) => s.date === date && s.endTime)
+      .map((s) => s.endTime!)
+      .sort()
+      .pop();
+    setNewStart(lastEnd || '');
+    setNewEnd('');
   };
 
   const handleAddSessionCancel = () => {
     setAddingToDate(null);
     setNewSessionName('');
-    setNewSessionHours(String(DEFAULT_SESSION_HOURS));
+    setNewStart('');
+    setNewEnd('');
   };
 
   const handleAddSessionSave = async () => {
     if (!currentYear || !addingToDate || !user?.email) return;
 
-    if (!isValidHours(newSessionHours)) {
-      alert(`Hours must be between ${MIN_SESSION_HOURS} and ${MAX_SESSION_HOURS}`);
+    if (!isValidTimeRange(newStart, newEnd)) {
+      alert('Please enter a start and end time (end must be after start)');
       return;
     }
 
@@ -306,7 +313,8 @@ export default function ManageSessionsPage() {
         nextSessionNumber,
         sessionName,
         user.email,
-        parseHours(newSessionHours)
+        newStart,
+        newEnd
       );
 
       setSessions((prev) => [...prev, created]);
@@ -330,6 +338,24 @@ export default function ManageSessionsPage() {
       default:
         return 'bg-gray-500/20 text-gray-300 border-gray-500/30';
     }
+  };
+
+  const timeInputClass = (invalid: boolean, accent = 'border-white/20') =>
+    `w-full bg-white/5 border rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 [color-scheme:dark] ${
+      invalid ? 'border-red-400/60' : accent
+    }`;
+
+  // Small line under the time inputs showing the computed hours
+  const HoursPreview = ({ start, end }: { start: string; end: string }) => {
+    if (!start || !end) return <p className="text-[11px] text-white/50">Enter start and end time</p>;
+    if (!isValidTimeRange(start, end)) return <p className="text-[11px] text-red-300">End time must be after start time</p>;
+    const h = getSessionHoursBreakdown({ startTime: start, endTime: end });
+    return (
+      <p className="text-[11px] text-white/60">
+        {formatHours(h.total)} hrs
+        {h.nonAcademic > 0 && <span className="text-amber-300"> • {formatHours(h.nonAcademic)} hrs non-academic</span>}
+      </p>
+    );
   };
 
   if (authLoading || loading) {
@@ -393,6 +419,26 @@ export default function ManageSessionsPage() {
 
         {/* Main Content */}
         <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-10 animate-[fadeInUp_0.7s_ease-out]">
+          {/* Sessions without times */}
+          {missingTimesCount > 0 && (
+            <div className="mb-4 px-4 py-3 rounded-2xl bg-amber-500/10 border border-amber-400/40 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <p className="text-sm text-amber-100">
+                <strong>{missingTimesCount}</strong> session{missingTimesCount === 1 ? '' : 's'} ha
+                {missingTimesCount === 1 ? 's' : 've'} no start/end time and count as <strong>0 hours</strong> for
+                every student. Click <strong>Edit</strong> on each to set the times.
+              </p>
+              <button
+                onClick={() => {
+                  setOnlyMissingTimes((v) => !v);
+                  setExpandedDate(null);
+                }}
+                className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-amber-100 text-xs sm:text-sm font-medium rounded-xl transition-all whitespace-nowrap"
+              >
+                {onlyMissingTimes ? 'Show all sessions' : 'Show only these'}
+              </button>
+            </div>
+          )}
+
           {/* Toolbar */}
           <div className="flex flex-wrap items-center justify-end gap-2 mb-4">
             <button
@@ -408,7 +454,7 @@ export default function ManageSessionsPage() {
             <button
               onClick={handleSyncSummary}
               disabled={syncing || refreshing}
-              title="Rebuild the summary students use (run once for old years)"
+              title="Rebuild the summary students use"
               className="px-3 py-2 bg-purple-500/15 hover:bg-purple-500/25 border border-purple-400/30 text-purple-200 text-xs sm:text-sm font-medium rounded-xl transition-all disabled:opacity-50"
             >
               {syncing ? 'Syncing...' : 'Sync Summary'}
@@ -428,6 +474,10 @@ export default function ManageSessionsPage() {
                 Create First Session
               </button>
             </div>
+          ) : Object.keys(sessionsByDate).length === 0 ? (
+            <div className="bg-white/5 backdrop-blur-xl border border-white/10 rounded-2xl p-10 text-center">
+              <p className="text-white/60">All sessions have start and end times. 🎉</p>
+            </div>
           ) : (
             <div className="space-y-4">
               {Object.entries(sessionsByDate)
@@ -438,8 +488,15 @@ export default function ManageSessionsPage() {
                   );
                   const isExpanded = expandedDate === date;
                   const activeSessions = dateSessions.filter((s) => s.status !== 'cancelled');
-                  const dateHours = activeSessions.reduce((sum, s) => sum + getSessionHours(s), 0);
+                  const dayHours = activeSessions.reduce(
+                    (acc, s) => {
+                      const h = getSessionHoursBreakdown(s);
+                      return { total: acc.total + h.total, nonAcademic: acc.nonAcademic + h.nonAcademic };
+                    },
+                    { total: 0, nonAcademic: 0 }
+                  );
                   const cancelledCount = dateSessions.length - activeSessions.length;
+                  const missingCount = activeSessions.filter((s) => !hasTimes(s)).length;
 
                   return (
                     <div
@@ -469,10 +526,12 @@ export default function ManageSessionsPage() {
                             </p>
                             <p className="text-xs text-white/60">
                               {dateSessions.length} session{dateSessions.length !== 1 ? 's' : ''} •{' '}
-                              <span className="text-purple-300">{formatHours(dateHours)} hrs</span>
-                              {cancelledCount > 0 && (
-                                <span className="text-red-300/80"> • {cancelledCount} cancelled</span>
+                              <span className="text-purple-300">{formatHours(dayHours.total)} hrs</span>
+                              {dayHours.nonAcademic > 0 && (
+                                <span className="text-amber-300"> ({formatHours(dayHours.nonAcademic)} non-academic)</span>
                               )}
+                              {missingCount > 0 && <span className="text-amber-300"> • {missingCount} need time</span>}
+                              {cancelledCount > 0 && <span className="text-red-300/80"> • {cancelledCount} cancelled</span>}
                             </p>
                           </div>
                         </div>
@@ -492,8 +551,7 @@ export default function ManageSessionsPage() {
                           <div className="p-3 sm:p-4 space-y-3">
                             {dateSessions.map((session) => {
                               const isProcessing = processingSession === session.sessionId;
-                              const hours = getSessionHours(session);
-                              const isOld = !hasStoredHours(session);
+                              const h = getSessionHoursBreakdown(session);
 
                               return (
                                 <div key={session.sessionId} className="bg-white/5 border border-white/10 rounded-xl p-4">
@@ -505,38 +563,42 @@ export default function ManageSessionsPage() {
                                         <span>•</span>
                                         <span className="capitalize">{session.status || 'active'}</span>
                                       </div>
-                                      <div className="flex gap-2">
-                                        <input
-                                          type="text"
-                                          value={editedName}
-                                          onChange={(e) => setEditedName(e.target.value)}
-                                          aria-label="Session name"
-                                          className="flex-1 min-w-0 bg-white/5 border border-white/20 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
-                                          placeholder="Session name"
-                                          disabled={isProcessing}
-                                        />
-                                        <div className="relative w-24 flex-shrink-0">
+                                      <input
+                                        type="text"
+                                        value={editedName}
+                                        onChange={(e) => setEditedName(e.target.value)}
+                                        aria-label="Session name"
+                                        className="w-full bg-white/5 border border-white/20 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+                                        placeholder="Session name"
+                                        disabled={isProcessing}
+                                      />
+                                      <div className="grid grid-cols-2 gap-2">
+                                        <div>
+                                          <label className="block text-[11px] text-white/60 mb-1">Start time</label>
                                           <input
-                                            type="number"
-                                            inputMode="decimal"
-                                            min={MIN_SESSION_HOURS}
-                                            max={MAX_SESSION_HOURS}
-                                            step="0.5"
-                                            value={editedHours}
-                                            onChange={(e) => setEditedHours(e.target.value)}
-                                            aria-label="Session hours"
+                                            type="time"
+                                            value={editedStart}
+                                            onChange={(e) => setEditedStart(e.target.value)}
+                                            aria-label="Start time"
                                             disabled={isProcessing}
-                                            className={`w-full bg-white/5 border rounded-lg pl-3 pr-9 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 ${
-                                              isValidHours(editedHours) ? 'border-white/20' : 'border-red-400/60'
-                                            }`}
+                                            className={timeInputClass(!!editedStart && !!editedEnd && !isValidTimeRange(editedStart, editedEnd))}
                                           />
-                                          <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-white/50 pointer-events-none">
-                                            hrs
-                                          </span>
+                                        </div>
+                                        <div>
+                                          <label className="block text-[11px] text-white/60 mb-1">End time</label>
+                                          <input
+                                            type="time"
+                                            value={editedEnd}
+                                            onChange={(e) => setEditedEnd(e.target.value)}
+                                            aria-label="End time"
+                                            disabled={isProcessing}
+                                            className={timeInputClass(!!editedStart && !!editedEnd && !isValidTimeRange(editedStart, editedEnd))}
+                                          />
                                         </div>
                                       </div>
+                                      <HoursPreview start={editedStart} end={editedEnd} />
                                       <p className="text-[11px] text-white/50">
-                                        Changing hours updates every student&apos;s hours for this session.
+                                        Changing the time updates every student&apos;s hours for this session.
                                       </p>
                                       <div className="flex gap-2">
                                         <button
@@ -567,13 +629,22 @@ export default function ManageSessionsPage() {
                                             <span className={`px-2 py-0.5 text-xs font-medium rounded-md border ${getStatusColor(session.status)}`}>
                                               {session.status || 'active'}
                                             </span>
-                                            <span
-                                              title={isOld ? 'Created before hours existed: counted as the default' : undefined}
-                                              className="px-2 py-0.5 text-xs font-medium rounded-md border bg-purple-500/15 text-purple-200 border-purple-400/30"
-                                            >
-                                              {formatHours(hours)} hrs
-                                              {isOld && <span className="text-purple-300/60"> (default)</span>}
-                                            </span>
+                                            {h.hasTimes ? (
+                                              <>
+                                                <span className="px-2 py-0.5 text-xs font-medium rounded-md border bg-purple-500/15 text-purple-200 border-purple-400/30">
+                                                  {formatTime12(session.startTime)} – {formatTime12(session.endTime)} • {formatHours(h.total)} hrs
+                                                </span>
+                                                {h.nonAcademic > 0 && (
+                                                  <span className="px-2 py-0.5 text-xs font-medium rounded-md border bg-amber-500/15 text-amber-200 border-amber-400/30">
+                                                    {formatHours(h.nonAcademic)} hrs non-academic
+                                                  </span>
+                                                )}
+                                              </>
+                                            ) : (
+                                              <span className="px-2 py-0.5 text-xs font-medium rounded-md border bg-amber-500/15 text-amber-200 border-amber-400/40">
+                                                No time set • 0 hrs
+                                              </span>
+                                            )}
                                           </div>
                                           <p className={`text-sm sm:text-base font-semibold mb-1 ${session.status === 'cancelled' ? 'text-white/50 line-through' : 'text-white'}`}>
                                             {session.name}
@@ -588,12 +659,16 @@ export default function ManageSessionsPage() {
                                         <button
                                           onClick={() => handleEditStart(session)}
                                           disabled={isProcessing}
-                                          className="px-3 py-1.5 bg-blue-500/20 hover:bg-blue-500/30 border border-blue-500/30 text-blue-200 text-xs font-medium rounded-lg transition-all disabled:opacity-50"
+                                          className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-all disabled:opacity-50 border ${
+                                            h.hasTimes
+                                              ? 'bg-blue-500/20 hover:bg-blue-500/30 border-blue-500/30 text-blue-200'
+                                              : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/40 text-amber-100'
+                                          }`}
                                         >
                                           <svg className="w-3 h-3 inline mr-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
                                           </svg>
-                                          Edit
+                                          {h.hasTimes ? 'Edit' : 'Set time'}
                                         </button>
 
                                         <button
@@ -631,76 +706,81 @@ export default function ManageSessionsPage() {
                               );
                             })}
 
-                            {/* Add New Session Form */}
-                            {addingToDate === date ? (
-                              <div className="bg-purple-500/10 border border-purple-400/30 rounded-xl p-4">
-                                <div className="space-y-3">
-                                  <div className="flex items-center gap-2 text-xs text-purple-300 mb-2">
-                                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                                    </svg>
-                                    <span className="font-medium">Add New Session</span>
-                                  </div>
-                                  <div className="flex gap-2">
+                            {/* Add New Session Form (hidden while filtering) */}
+                            {!onlyMissingTimes &&
+                              (addingToDate === date ? (
+                                <div className="bg-purple-500/10 border border-purple-400/30 rounded-xl p-4">
+                                  <div className="space-y-3">
+                                    <div className="flex items-center gap-2 text-xs text-purple-300 mb-2">
+                                      <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+                                      </svg>
+                                      <span className="font-medium">Add New Session</span>
+                                    </div>
                                     <input
                                       type="text"
                                       value={newSessionName}
                                       onChange={(e) => setNewSessionName(e.target.value)}
                                       aria-label="New session name"
-                                      className="flex-1 min-w-0 bg-white/5 border border-purple-400/30 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
+                                      className="w-full bg-white/5 border border-purple-400/30 rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500"
                                       placeholder="Session name"
                                       disabled={addingSession}
                                       autoFocus
                                     />
-                                    <div className="relative w-24 flex-shrink-0">
-                                      <input
-                                        type="number"
-                                        inputMode="decimal"
-                                        min={MIN_SESSION_HOURS}
-                                        max={MAX_SESSION_HOURS}
-                                        step="0.5"
-                                        value={newSessionHours}
-                                        onChange={(e) => setNewSessionHours(e.target.value)}
-                                        aria-label="New session hours"
+                                    <div className="grid grid-cols-2 gap-2">
+                                      <div>
+                                        <label className="block text-[11px] text-white/60 mb-1">Start time</label>
+                                        <input
+                                          type="time"
+                                          value={newStart}
+                                          onChange={(e) => setNewStart(e.target.value)}
+                                          aria-label="New session start time"
+                                          disabled={addingSession}
+                                          className={timeInputClass(!!newStart && !!newEnd && !isValidTimeRange(newStart, newEnd), 'border-purple-400/30')}
+                                        />
+                                      </div>
+                                      <div>
+                                        <label className="block text-[11px] text-white/60 mb-1">End time</label>
+                                        <input
+                                          type="time"
+                                          value={newEnd}
+                                          onChange={(e) => setNewEnd(e.target.value)}
+                                          aria-label="New session end time"
+                                          disabled={addingSession}
+                                          className={timeInputClass(!!newStart && !!newEnd && !isValidTimeRange(newStart, newEnd), 'border-purple-400/30')}
+                                        />
+                                      </div>
+                                    </div>
+                                    <HoursPreview start={newStart} end={newEnd} />
+                                    <div className="flex gap-2">
+                                      <button
+                                        onClick={handleAddSessionSave}
+                                        disabled={addingSession || !newSessionName.trim() || !isValidTimeRange(newStart, newEnd)}
+                                        className="flex-1 px-4 py-2 bg-gradient-to-r from-purple-500 to-pink-600 hover:from-purple-600 hover:to-pink-700 text-white text-sm font-medium rounded-lg transition-all disabled:opacity-50"
+                                      >
+                                        {addingSession ? 'Adding...' : 'Add Session'}
+                                      </button>
+                                      <button
+                                        onClick={handleAddSessionCancel}
                                         disabled={addingSession}
-                                        className={`w-full bg-white/5 border rounded-lg pl-3 pr-9 py-2 text-white text-sm focus:outline-none focus:ring-2 focus:ring-purple-500 ${
-                                          isValidHours(newSessionHours) ? 'border-purple-400/30' : 'border-red-400/60'
-                                        }`}
-                                      />
-                                      <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-white/50 pointer-events-none">
-                                        hrs
-                                      </span>
+                                        className="flex-1 px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-lg transition-all disabled:opacity-50"
+                                      >
+                                        Cancel
+                                      </button>
                                     </div>
                                   </div>
-                                  <div className="flex gap-2">
-                                    <button
-                                      onClick={handleAddSessionSave}
-                                      disabled={addingSession || !newSessionName.trim() || !isValidHours(newSessionHours)}
-                                      className="flex-1 px-4 py-2 bg-gradient-to-r from-purple-500 to-pink-600 hover:from-purple-600 hover:to-pink-700 text-white text-sm font-medium rounded-lg transition-all disabled:opacity-50"
-                                    >
-                                      {addingSession ? 'Adding...' : 'Add Session'}
-                                    </button>
-                                    <button
-                                      onClick={handleAddSessionCancel}
-                                      disabled={addingSession}
-                                      className="flex-1 px-4 py-2 bg-white/10 hover:bg-white/20 text-white text-sm font-medium rounded-lg transition-all disabled:opacity-50"
-                                    >
-                                      Cancel
-                                    </button>
-                                  </div>
                                 </div>
-                              </div>
-                            ) : (
-                              <button
-                                onClick={() => handleAddSessionStart(date)}
-                                className="w-full px-4 py-3 bg-purple-500/10 hover:bg-purple-500/20 border border-purple-400/30 hover:border-purple-400/50 text-purple-300 rounded-xl transition-all flex items-center justify-center gap-2 text-sm font-medium"
-                              >
-                                <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-                                </svg>
-                                Add New Session
-                              </button>
-                            )}
+                              ) : (
+                                <button
+                                  onClick={() => handleAddSessionStart(date)}
+                                  className="w-full px-4 py-3 bg-purple-500/10 hover:bg-purple-500/20 border border-purple-400/30 hover:border-purple-400/50 text-purple-300 rounded-xl transition-all flex items-center justify-center gap-2 text-sm font-medium"
+                                >
+                                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+                                  </svg>
+                                  Add New Session
+                                </button>
+                              ))}
                           </div>
                         </div>
                       )}
