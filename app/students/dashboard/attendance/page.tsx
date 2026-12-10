@@ -8,16 +8,17 @@ import Image from 'next/image';
 import { getAppSettings } from '@/lib/services/settingsService';
 import { getStudentByEmail, Student } from '@/lib/services/studentService';
 import {
-  getSessionsSummaryWithHours,
+  getSessionsSummaryWithTimes,
   getSummaryDates,
   getHoursFromSummary,
   getLocalDateString,
+  formatHours,
+  formatTime12,
+  NON_ACADEMIC_TARGET_HOURS,
   SessionsSummaryDoc,
 } from '@/lib/services/sessionService';
 import { getStudentAttendanceByDates } from '@/lib/services/attendanceService';
 
-// Percentage is always out of this many hours
-const TARGET_HOURS = 40;
 // Which marked categories count as Present. Remove 'lab' to exclude lab sessions.
 const COUNTED_CATEGORIES = ['od', 'scholarship', 'lab'];
 // How many dates are shown by default / added by "Load older days"
@@ -38,8 +39,6 @@ interface DateRow {
   heldHours: number;
 }
 
-const formatHours = (h: number): string => (Number.isInteger(h) ? `${h}` : h.toFixed(1));
-
 // Parse YYYY-MM-DD as a LOCAL date (new Date('YYYY-MM-DD') is UTC)
 const parseLocalDate = (dateStr: string): Date => new Date(dateStr + 'T00:00:00');
 
@@ -48,6 +47,20 @@ const formatDate = (dateStr: string): string =>
 
 const getDayName = (dateStr: string): string =>
   parseLocalDate(dateStr).toLocaleDateString('en-IN', { weekday: 'short' });
+
+const getPercentageColor = (percentage: number): string => {
+  if (percentage >= 90) return 'text-emerald-400';
+  if (percentage >= 75) return 'text-blue-400';
+  if (percentage >= 60) return 'text-yellow-400';
+  return 'text-red-400';
+};
+
+const getBarColor = (percentage: number): string => {
+  if (percentage >= 90) return 'bg-emerald-400';
+  if (percentage >= 75) return 'bg-blue-400';
+  if (percentage >= 60) return 'bg-yellow-400';
+  return 'bg-red-400';
+};
 
 export default function StudentAttendancePage() {
   const { user, loading: authLoading, signOut } = useAuth();
@@ -59,8 +72,8 @@ export default function StudentAttendancePage() {
   const [student, setStudent] = useState<Student | null>(null);
   const [isLoggingOut, setIsLoggingOut] = useState(false);
 
-  // From the summary doc (1 read): which dates / session numbers exist + their hours
-  const [summary, setSummary] = useState<SessionsSummaryDoc>({ dates: {}, hours: {} });
+  // From the summary doc (1 read): which dates / session numbers exist + their times
+  const [summary, setSummary] = useState<SessionsSummaryDoc>({ dates: {}, times: {} });
   // Session numbers this student attended, per date: { "2026-11-04": Set{1,3} }
   const [attendedByDate, setAttendedByDate] = useState<Record<string, Set<number>>>({});
 
@@ -103,7 +116,7 @@ export default function StudentAttendancePage() {
       }
       setStudent(studentData);
 
-      const summaryData = await getSessionsSummaryWithHours(year);
+      const summaryData = await getSessionsSummaryWithTimes(year);
       setSummary(summaryData);
 
       // Only dates up to today can have attendance
@@ -159,13 +172,12 @@ export default function StudentAttendancePage() {
     [summary, today]
   );
 
-  // Whole-term statistics using each session's saved hours
+  // Whole-term statistics from each session's start/end time
   const stats = useMemo(() => {
     let presentCount = 0;
-    let absentCount = 0;
-    let pendingCount = 0;
-    let presentHours = 0;
-    let absentHours = 0;
+    let presentHours = 0;     // before + after 5 PM
+    let heldHours = 0;        // all sessions held so far (present + absent)
+    let nonAcademicHours = 0; // present hours after 5 PM
 
     heldDates.forEach((date) => {
       const attended = attendedByDate[date];
@@ -173,36 +185,32 @@ export default function StudentAttendancePage() {
         const h = getHoursFromSummary(summary, date, n);
         if (attended?.has(n)) {
           presentCount++;
-          presentHours += h;
-        } else if (date === today) {
-          pendingCount++; // today, not marked yet: not absent yet
-        } else {
-          absentCount++;
-          absentHours += h;
+          presentHours += h.total;
+          nonAcademicHours += h.nonAcademic;
+          heldHours += h.total;
+        } else if (date !== today) {
+          heldHours += h.total;
         }
+        // today + not marked yet: pending, not counted
       });
     });
 
-    const pct = (presentHours / TARGET_HOURS) * 100;
+    const overall = heldHours > 0 ? (presentHours / heldHours) * 100 : 0;
+    const nonAcademic = (nonAcademicHours / NON_ACADEMIC_TARGET_HOURS) * 100;
 
     return {
       presentCount,
-      absentCount,
-      pendingCount,
       presentHours,
-      absentHours,
-      totalHours: presentHours + absentHours,
-      percentage: Math.min(parseFloat(pct.toFixed(1)), 100),
+      heldHours,
+      nonAcademicHours,
+      overallPercentage: parseFloat(overall.toFixed(1)),
+      nonAcademicPercentage: Math.min(parseFloat(nonAcademic.toFixed(1)), 100),
     };
   }, [heldDates, attendedByDate, summary, today]);
 
   // Highest session number on any held date = number of grid columns
   const maxSessionNumber = useMemo(
-    () =>
-      heldDates.reduce(
-        (max, d) => Math.max(max, ...(summary.dates[d] || [0])),
-        0
-      ),
+    () => heldDates.reduce((max, d) => Math.max(max, ...(summary.dates[d] || [0])), 0),
     [heldDates, summary]
   );
 
@@ -229,16 +237,20 @@ export default function StudentAttendancePage() {
           }
 
           const h = getHoursFromSummary(summary, date, n);
-          const label = `Session ${n} • ${formatHours(h)} hrs`;
+          const t = summary.times?.[date]?.[String(n)];
+          const label = h.hasTimes
+            ? `Session ${n} • ${formatTime12(t?.start)}–${formatTime12(t?.end)} • ${formatHours(h.total)} hrs` +
+              (h.nonAcademic > 0 ? ` (${formatHours(h.nonAcademic)} non-academic)` : '')
+            : `Session ${n} • Time not set • 0 hrs`;
 
           if (attended?.has(n)) {
-            rowPresent += h;
-            rowHeld += h;
+            rowPresent += h.total;
+            rowHeld += h.total;
             cells.push({ sessionNumber: n, status: 'present', title: `${label} • Present` });
           } else if (date === today) {
             cells.push({ sessionNumber: n, status: 'pending', title: `${label} • Not marked yet` });
           } else {
-            rowHeld += h;
+            rowHeld += h.total;
             cells.push({ sessionNumber: n, status: 'absent', title: `${label} • Absent` });
           }
         }
@@ -249,20 +261,6 @@ export default function StudentAttendancePage() {
   );
 
   const hasOlderDates = !pickedDate && visibleCount < heldDates.length;
-
-  const getPercentageColor = (percentage: number): string => {
-    if (percentage >= 90) return 'text-emerald-400';
-    if (percentage >= 75) return 'text-blue-400';
-    if (percentage >= 60) return 'text-yellow-400';
-    return 'text-red-400';
-  };
-
-  const getBarColor = (percentage: number): string => {
-    if (percentage >= 90) return 'bg-emerald-400';
-    if (percentage >= 75) return 'bg-blue-400';
-    if (percentage >= 60) return 'bg-yellow-400';
-    return 'bg-red-400';
-  };
 
   if (authLoading || loading) {
     return (
@@ -386,60 +384,62 @@ export default function StudentAttendancePage() {
                 </p>
               </div>
 
-              {/* Absent Hours */}
-              <div className="bg-gradient-to-br from-red-500/20 to-rose-600/20 border border-red-500/30 rounded-xl sm:rounded-2xl p-4 sm:p-6">
+              {/* Non-Academic Hours */}
+              <div className="bg-gradient-to-br from-amber-500/20 to-orange-600/20 border border-amber-500/30 rounded-xl sm:rounded-2xl p-4 sm:p-6">
                 <div className="flex items-center justify-between mb-2">
-                  <p className="text-[10px] sm:text-xs text-red-200/80 uppercase tracking-wider">Absent Hours</p>
-                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-red-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  <p className="text-[10px] sm:text-xs text-amber-200/80 uppercase tracking-wider">Non-Academic Hours</p>
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-amber-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
                   </svg>
                 </div>
-                <p className="text-2xl sm:text-3xl font-bold text-red-100 mb-1">
-                  {formatHours(stats.absentHours)}
+                <p className="text-2xl sm:text-3xl font-bold text-amber-100 mb-1">
+                  {formatHours(stats.nonAcademicHours)}
                   <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
                 </p>
-                <p className="text-[10px] sm:text-xs text-red-200/60">
-                  {stats.absentCount} session{stats.absentCount === 1 ? '' : 's'} missed
-                </p>
+                <p className="text-[10px] sm:text-xs text-amber-200/60">After 5:00 PM</p>
               </div>
 
-              {/* Total Hours */}
+              {/* Overall Percentage */}
               <div className="bg-gradient-to-br from-blue-500/20 to-cyan-600/20 border border-blue-500/30 rounded-xl sm:rounded-2xl p-4 sm:p-6">
                 <div className="flex items-center justify-between mb-2">
-                  <p className="text-[10px] sm:text-xs text-blue-200/80 uppercase tracking-wider">Total Hours</p>
+                  <p className="text-[10px] sm:text-xs text-blue-200/80 uppercase tracking-wider">Overall</p>
                   <svg className="w-4 h-4 sm:w-5 sm:h-5 text-blue-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
-                  </svg>
-                </div>
-                <p className="text-2xl sm:text-3xl font-bold text-blue-100 mb-1">
-                  {formatHours(stats.totalHours)}
-                  <span className="text-base sm:text-lg font-semibold ml-1">hrs</span>
-                </p>
-                <p className="text-[10px] sm:text-xs text-blue-200/60">
-                  {stats.presentCount + stats.absentCount} sessions held
-                  {stats.pendingCount > 0 && <span className="text-amber-300"> • {stats.pendingCount} pending</span>}
-                </p>
-              </div>
-
-              {/* Percentage */}
-              <div className="bg-gradient-to-br from-purple-500/20 to-pink-600/20 border border-purple-500/30 rounded-xl sm:rounded-2xl p-4 sm:p-6">
-                <div className="flex items-center justify-between mb-2">
-                  <p className="text-[10px] sm:text-xs text-purple-200/80 uppercase tracking-wider">Percentage</p>
-                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-purple-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z" />
                   </svg>
                 </div>
-                <p className={`text-2xl sm:text-3xl font-bold mb-1 ${getPercentageColor(stats.percentage)}`}>
-                  {stats.percentage}%
+                <p className={`text-2xl sm:text-3xl font-bold mb-1 ${getPercentageColor(stats.overallPercentage)}`}>
+                  {stats.overallPercentage}%
                 </p>
                 <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden mb-1.5">
                   <div
-                    className={`h-full ${getBarColor(stats.percentage)} rounded-full transition-all duration-700`}
-                    style={{ width: `${stats.percentage}%` }}
+                    className={`h-full ${getBarColor(stats.overallPercentage)} rounded-full transition-all duration-700`}
+                    style={{ width: `${stats.overallPercentage}%` }}
+                  />
+                </div>
+                <p className="text-[10px] sm:text-xs text-blue-200/60">
+                  {formatHours(stats.presentHours)} of {formatHours(stats.heldHours)} hrs held
+                </p>
+              </div>
+
+              {/* Non-Academic Percentage */}
+              <div className="bg-gradient-to-br from-purple-500/20 to-pink-600/20 border border-purple-500/30 rounded-xl sm:rounded-2xl p-4 sm:p-6">
+                <div className="flex items-center justify-between mb-2">
+                  <p className="text-[10px] sm:text-xs text-purple-200/80 uppercase tracking-wider">Non-Academic %</p>
+                  <svg className="w-4 h-4 sm:w-5 sm:h-5 text-purple-300" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                  </svg>
+                </div>
+                <p className={`text-2xl sm:text-3xl font-bold mb-1 ${getPercentageColor(stats.nonAcademicPercentage)}`}>
+                  {stats.nonAcademicPercentage}%
+                </p>
+                <div className="w-full h-1.5 bg-white/10 rounded-full overflow-hidden mb-1.5">
+                  <div
+                    className={`h-full ${getBarColor(stats.nonAcademicPercentage)} rounded-full transition-all duration-700`}
+                    style={{ width: `${stats.nonAcademicPercentage}%` }}
                   />
                 </div>
                 <p className="text-[10px] sm:text-xs text-purple-200/60">
-                  {formatHours(stats.presentHours)} of {TARGET_HOURS} hrs
+                  {formatHours(stats.nonAcademicHours)} of {NON_ACADEMIC_TARGET_HOURS} hrs
                 </p>
               </div>
             </div>
@@ -485,7 +485,7 @@ export default function StudentAttendancePage() {
               <div className="p-4 sm:p-6 border-b border-white/10">
                 <h3 className="text-lg sm:text-xl font-bold text-white">Attendance Records</h3>
                 <p className="text-xs sm:text-sm text-white/60 mt-1">
-                  Tap a cell to see its hours
+                  Tap a cell to see its time and hours
                   <span className="text-amber-300/80"> • ● = not marked yet today</span>
                 </p>
               </div>
