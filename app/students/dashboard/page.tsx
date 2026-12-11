@@ -17,6 +17,7 @@ import {
   NON_ACADEMIC_TARGET_HOURS,
 } from '@/lib/services/sessionService';
 import { getStudentAttendanceByDates } from '@/lib/services/attendanceService';
+import WhatsAppJoinPopup from '@/components/WhatsAppJoinPopup';
 
 // Which marked categories count as Present (same as the Attendance page)
 const COUNTED_CATEGORIES = ['od', 'scholarship', 'lab'];
@@ -402,6 +403,9 @@ export default function StudentDashboard() {
           </div>
         </main>
       </div>
+
+      {/* WhatsApp group popup: shows only after a new attendance mark, until Join is clicked */}
+      <WhatsAppJoinPopup year={currentYear} regno={student.regno} uid={user?.uid} />
 
       <style jsx global>{`
         @keyframes fadeInUp {
