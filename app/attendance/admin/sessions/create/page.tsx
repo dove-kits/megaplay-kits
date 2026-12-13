@@ -12,6 +12,8 @@ import {
   getLocalDateString,
   getSessionHoursBreakdown,
   isValidTimeRange,
+  endsNextDay,
+  TIME_RANGE_ERROR,
   formatHours,
   formatTime12,
   NON_ACADEMIC_START,
@@ -296,7 +298,7 @@ export default function CreateSessionsPage() {
 
     const badRange = sessionInputs.find((s) => !isValidTimeRange(s.startTime, s.endTime));
     if (badRange) {
-      setError(`Session ${badRange.sessionNumber}: end time must be after start time`);
+      setError(`Session ${badRange.sessionNumber}: ${TIME_RANGE_ERROR}`);
       return;
     }
 
@@ -619,11 +621,14 @@ export default function CreateSessionsPage() {
 
                         <p className={`text-xs mt-2 ${rangeInvalid ? 'text-red-300' : 'text-white/60'}`}>
                           {rangeInvalid
-                            ? 'End time must be after start time'
+                            ? TIME_RANGE_ERROR
                             : h.hasTimes
                               ? (
                                 <>
                                   {formatHours(h.total)} hrs
+                                  {endsNextDay(session.startTime, session.endTime) && (
+                                    <span className="text-sky-300"> • ends next day (counted on this date)</span>
+                                  )}
                                   {h.nonAcademic > 0 && (
                                     <span className="text-amber-300">
                                       {' '}• {formatHours(h.nonAcademic)} hrs non-academic
