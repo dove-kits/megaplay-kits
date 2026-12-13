@@ -24,7 +24,7 @@ import { TTLCache } from '../utils/ttlCache';
 // =====================================================================
 
 /** From this time (IST, 24-hour HH:MM) onwards, hours are NON-ACADEMIC. */
-export const NON_ACADEMIC_START = '16:00';
+export const NON_ACADEMIC_START = '16:30';
 
 /** The non-academic percentage is out of this many hours. */
 export const NON_ACADEMIC_TARGET_HOURS = 40;
@@ -38,12 +38,44 @@ export const timeToMinutes = (t?: string | null): number | null => {
   return h * 60 + m;
 };
 
-/** Both times valid and end is after start (same day). */
-export const isValidTimeRange = (start?: string | null, end?: string | null): boolean => {
+/** Longest session allowed. Stops mistakes like 10:00 -> 09:00 becoming 23 hours. */
+export const MAX_SESSION_HOURS = 12;
+
+/** Message to show when a time range is not accepted. */
+export const TIME_RANGE_ERROR = `Session must be between 1 minute and ${MAX_SESSION_HOURS} hours (end can be after midnight)`;
+
+/**
+ * Start/end in minutes. If the end is EARLIER than the start, the session
+ * runs past midnight (e.g. 23:00 -> 03:00), so the end moves to the next day.
+ * The session still belongs to the date it was created for.
+ * Returns null when invalid (missing times, start == end, or longer than MAX_SESSION_HOURS).
+ */
+const sessionMinutes = (
+  start?: string | null,
+  end?: string | null
+): { start: number; end: number } | null => {
   const s = timeToMinutes(start);
   const e = timeToMinutes(end);
-  return s !== null && e !== null && e > s;
+  if (s === null || e === null || e === s) return null;
+  const endAdj = e > s ? e : e + 24 * 60; // past midnight -> next day
+  if (endAdj - s > MAX_SESSION_HOURS * 60) return null;
+  return { start: s, end: endAdj };
 };
+
+/** Valid range. The end may be after midnight (next day). */
+export const isValidTimeRange = (start?: string | null, end?: string | null): boolean =>
+  sessionMinutes(start, end) !== null;
+
+/** True when the session ends after midnight, e.g. 23:00 -> 03:00. */
+export const endsNextDay = (start?: string | null, end?: string | null): boolean => {
+  const s = timeToMinutes(start);
+  const e = timeToMinutes(end);
+  return s !== null && e !== null && e < s && isValidTimeRange(start, end);
+};
+
+/** "11:00 PM – 3:00 AM (next day)" */
+export const formatTimeRange = (start?: string | null, end?: string | null): string =>
+  `${formatTime12(start)} – ${formatTime12(end)}${endsNextDay(start, end) ? ' (next day)' : ''}`;
 
 /** "17:30" -> "5:30 PM" */
 export const formatTime12 = (t?: string | null): string => {
@@ -73,6 +105,8 @@ const round2 = (n: number) => Math.round(n * 100) / 100;
  * Hours of a session from its start/end time.
  * A session crossing NON_ACADEMIC_START is split,
  * e.g. with 16:30: 16:00-18:00 = 0.5 academic + 1.5 non-academic.
+ * A session past midnight (e.g. 23:00-03:00) counts on the date it was created for;
+ * the hours after midnight are part of that evening, so they are non-academic.
  * On a NON-ACADEMIC DAY every hour is non-academic, whatever the time.
  * No (valid) times -> 0 hours.
  */
@@ -80,11 +114,11 @@ export const getSessionHoursBreakdown = (
   s?: { startTime?: string | null; endTime?: string | null } | null,
   nonAcademicDay: boolean = false
 ): SessionHoursBreakdown => {
-  const start = timeToMinutes(s?.startTime);
-  const end = timeToMinutes(s?.endTime);
-  if (start === null || end === null || end <= start) {
+  const range = sessionMinutes(s?.startTime, s?.endTime);
+  if (!range) {
     return { hasTimes: false, total: 0, academic: 0, nonAcademic: 0 };
   }
+  const { start, end } = range;
 
   if (nonAcademicDay) {
     const total = round2((end - start) / 60);
@@ -481,7 +515,7 @@ export const updateSessionTimes = async (
 ): Promise<void> => {
   try {
     if (!isValidTimeRange(startTime, endTime)) {
-      throw new Error('End time must be after start time');
+      throw new Error(TIME_RANGE_ERROR);
     }
 
     const colName = getYearCollectionName('sessions', year);
