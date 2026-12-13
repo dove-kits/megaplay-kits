@@ -22,8 +22,10 @@ import {
   NonAcademicDaysMap,
   getSessionHoursBreakdown,
   isValidTimeRange,
+  endsNextDay,
+  formatTimeRange,
+  TIME_RANGE_ERROR,
   formatHours,
-  formatTime12,
 } from '@/lib/services/sessionService';
 
 export default function ManageSessionsPage() {
@@ -208,7 +210,7 @@ export default function ManageSessionsPage() {
       return;
     }
     if (!isValidTimeRange(editedStart, editedEnd)) {
-      alert('End time must be after start time');
+      alert(TIME_RANGE_ERROR);
       return;
     }
 
@@ -332,7 +334,7 @@ export default function ManageSessionsPage() {
     if (!currentYear || !addingToDate || !user?.email) return;
 
     if (!isValidTimeRange(newStart, newEnd)) {
-      alert('Please enter a start and end time (end must be after start)');
+      alert(`Please enter a start and end time. ${TIME_RANGE_ERROR}`);
       return;
     }
 
@@ -382,11 +384,12 @@ export default function ManageSessionsPage() {
   // Small line under the time inputs showing the computed hours
   const HoursPreview = ({ start, end, date }: { start: string; end: string; date: string }) => {
     if (!start || !end) return <p className="text-[11px] text-white/50">Enter start and end time</p>;
-    if (!isValidTimeRange(start, end)) return <p className="text-[11px] text-red-300">End time must be after start time</p>;
+    if (!isValidTimeRange(start, end)) return <p className="text-[11px] text-red-300">{TIME_RANGE_ERROR}</p>;
     const h = getSessionHoursBreakdown({ startTime: start, endTime: end }, isNonAcadDay(date));
     return (
       <p className="text-[11px] text-white/60">
         {formatHours(h.total)} hrs
+        {endsNextDay(start, end) && <span className="text-sky-300"> • ends next day</span>}
         {h.nonAcademic > 0 && <span className="text-amber-300"> • {formatHours(h.nonAcademic)} hrs non-academic</span>}
       </p>
     );
@@ -701,7 +704,7 @@ export default function ManageSessionsPage() {
                                             {h.hasTimes ? (
                                               <>
                                                 <span className="px-2 py-0.5 text-xs font-medium rounded-md border bg-purple-500/15 text-purple-200 border-purple-400/30">
-                                                  {formatTime12(session.startTime)} – {formatTime12(session.endTime)} • {formatHours(h.total)} hrs
+                                                  {formatTimeRange(session.startTime, session.endTime)} • {formatHours(h.total)} hrs
                                                 </span>
                                                 {h.nonAcademic > 0 && (
                                                   <span className="px-2 py-0.5 text-xs font-medium rounded-md border bg-amber-500/15 text-amber-200 border-amber-400/30">
