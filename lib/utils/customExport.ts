@@ -2,6 +2,8 @@
 // Excel workbook for the admin "Custom Export" page:
 //   one file per category (OD / Lab / Scholarship),
 //   one sheet per day, and inside each sheet the data grouped session-wise.
+// Uses xlsx-js-style (same API as xlsx, plus cell styles) for the yellow
+// session headings and bold header rows.
 import type { AttendanceRecord } from '../services/attendanceService';
 import type { Session } from '../services/sessionService';
 import { formatTimeRange, getSessionHoursBreakdown } from '../services/sessionService';
@@ -20,13 +22,17 @@ export interface DayData {
   records: AttendanceRecord[]; // every category for that date
 }
 
+export type RowStyle = 'title' | 'session' | 'header';
+
 export interface SheetSpec {
   name: string;
   aoa: (string | number)[][];
   merges: { s: { r: number; c: number }; e: { r: number; c: number } }[];
   cols: { wch: number }[];
+  styles: { row: number; style: RowStyle }[];
 }
 
+const NCOLS = 6;
 const HEAD = ['S.No', 'Name', 'Register Number', 'Department', 'Date', 'Session'];
 const COLS = [{ wch: 6 }, { wch: 30 }, { wch: 18 }, { wch: 18 }, { wch: 14 }, { wch: 40 }];
 
@@ -59,11 +65,17 @@ export const datesBetween = (from: string, to: string, max = 62): string[] => {
   return out;
 };
 
-const sessionLabel = (s: { sessionNumber: number; name?: string; startTime?: string; endTime?: string; status?: string }) => {
+type SessionLike = { sessionNumber: number; name?: string; startTime?: string; endTime?: string; status?: string };
+
+/** Short label used in the Session column, e.g. "Session 5: 8:30 PM" */
+const sessionShort = (s: SessionLike) => `Session ${s.sessionNumber}: ${s.name || `Session ${s.sessionNumber}`}`;
+
+/** Heading label, e.g. "Session 5: 8:30 PM • 8:30 PM – 10:30 PM" */
+const sessionLabel = (s: SessionLike) => {
   const h = getSessionHoursBreakdown(s);
   const time = h.hasTimes ? ` • ${formatTimeRange(s.startTime, s.endTime)}` : '';
   const cancelled = s.status === 'cancelled' ? ' [cancelled]' : '';
-  return `Session ${s.sessionNumber}: ${s.name || `Session ${s.sessionNumber}`}${time}${cancelled}`;
+  return `${sessionShort(s)}${time}${cancelled}`;
 };
 
 /** Department A→Z (blank last), then name A→Z */
@@ -86,23 +98,14 @@ export const countByDate = (days: DayData[], category: ExportCategory): Record<s
 
 /**
  * Build the sheets for ONE category (pure: easy to test).
- *  - "Summary" sheet: every day × session with the count
- *  - one sheet per day: a heading row per session, then its students
- *    sorted by department, then name
+ * One sheet per day: a yellow heading row per session, a bold column-header
+ * row, then its students sorted by department, then name.
  */
 export const buildCategorySheets = (
   category: ExportCategory,
-  days: DayData[],
-  title: string
+  days: DayData[]
 ): SheetSpec[] => {
   const label = CATEGORY_LABELS[category];
-  const summary: (string | number)[][] = [
-    [`${title} – ${label} attendance`],
-    [`${formatDay(days[0]?.date || '')} to ${formatDay(days[days.length - 1]?.date || '')}`],
-    [],
-    ['Date', 'Session', 'Students'],
-  ];
-  let grandTotal = 0;
   const daySheets: SheetSpec[] = [];
 
   days.forEach((day) => {
@@ -110,18 +113,18 @@ export const buildCategorySheets = (
 
     // Group by session (sessions of the day first, then any records whose session was deleted)
     const sessionsById = new Map(day.sessions.map((s) => [s.sessionId, s]));
-    const groups = new Map<string, { label: string; order: number; rows: AttendanceRecord[] }>();
+    const groups = new Map<string, { label: string; short: string; order: number; rows: AttendanceRecord[] }>();
 
     day.sessions.forEach((s) => {
-      groups.set(s.sessionId, { label: sessionLabel(s), order: s.sessionNumber || 0, rows: [] });
+      groups.set(s.sessionId, { label: sessionLabel(s), short: sessionShort(s), order: s.sessionNumber || 0, rows: [] });
     });
     records.forEach((r) => {
       if (!groups.has(r.sessionId)) {
         const s = sessionsById.get(r.sessionId);
+        const short = `Session ${r.sessionNumber}${r.sessionName ? `: ${r.sessionName}` : ''}`;
         groups.set(r.sessionId, {
-          label: s
-            ? sessionLabel(s)
-            : `Session ${r.sessionNumber}${r.sessionName ? `: ${r.sessionName}` : ''} [session deleted]`,
+          label: s ? sessionLabel(s) : `${short} [session deleted]`,
+          short: s ? sessionShort(s) : short,
           order: r.sessionNumber || 99,
           rows: [],
         });
@@ -137,9 +140,10 @@ export const buildCategorySheets = (
       [],
     ];
     const merges: SheetSpec['merges'] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: 5 } },
-      { s: { r: 1, c: 0 }, e: { r: 1, c: 5 } },
+      { s: { r: 0, c: 0 }, e: { r: 0, c: NCOLS - 1 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: NCOLS - 1 } },
     ];
+    const styles: SheetSpec['styles'] = [{ row: 0, style: 'title' }];
 
     if (ordered.length === 0) {
       aoa.push(['No sessions on this day']);
@@ -147,17 +151,17 @@ export const buildCategorySheets = (
 
     ordered.forEach((g) => {
       g.rows.sort(byDeptThenName);
-      summary.push([formatDay(day.date), g.label, g.rows.length]);
-      grandTotal += g.rows.length;
 
-      // Session heading (merged across all columns)
+      // Session heading (merged across all columns, yellow + bold)
       const headingRow = aoa.length;
       aoa.push([`${g.label} — ${g.rows.length} student${g.rows.length === 1 ? '' : 's'}`]);
-      merges.push({ s: { r: headingRow, c: 0 }, e: { r: headingRow, c: 5 } });
+      merges.push({ s: { r: headingRow, c: 0 }, e: { r: headingRow, c: NCOLS - 1 } });
+      styles.push({ row: headingRow, style: 'session' });
 
       if (g.rows.length === 0) {
         aoa.push(['No students marked']);
       } else {
+        styles.push({ row: aoa.length, style: 'header' });
         aoa.push(HEAD);
         g.rows.forEach((r, i) => {
           aoa.push([
@@ -166,46 +170,63 @@ export const buildCategorySheets = (
             (r.regno || '').toUpperCase(),
             r.department || '—',
             formatDay(r.date || day.date),
-            `Session ${r.sessionNumber}${r.sessionName ? `: ${r.sessionName}` : ''}`,
+            g.short, // same session number + name as the heading
           ]);
         });
       }
       aoa.push([]);
     });
 
-    daySheets.push({ name: sheetNameFor(day.date), aoa, merges, cols: COLS });
+    daySheets.push({ name: sheetNameFor(day.date), aoa, merges, cols: COLS, styles });
   });
 
-  summary.push([], ['Total', '', grandTotal]);
+  return daySheets;
+};
 
-  return [
-    {
-      name: 'Summary',
-      aoa: summary,
-      merges: [
-        { s: { r: 0, c: 0 }, e: { r: 0, c: 2 } },
-        { s: { r: 1, c: 0 }, e: { r: 1, c: 2 } },
-      ],
-      cols: [{ wch: 14 }, { wch: 55 }, { wch: 10 }],
-    },
-    ...daySheets,
-  ];
+const STYLE: Record<RowStyle, any> = {
+  title: { font: { bold: true, sz: 14 } },
+  session: {
+    font: { bold: true, sz: 12 },
+    fill: { patternType: 'solid', fgColor: { rgb: 'FFFF00' } },
+    alignment: { vertical: 'center' },
+  },
+  header: { font: { bold: true } },
 };
 
 /** Download one .xlsx for one category. */
 export const downloadCategoryWorkbook = async (
   category: ExportCategory,
   days: DayData[],
-  title: string,
   fileName: string
 ): Promise<void> => {
-  const XLSX = await import('xlsx');
+  // xlsx-js-style is CommonJS: depending on the bundler the API is on the module or on .default
+  const mod: any = await import('xlsx-js-style');
+  const XLSX = mod.utils ? mod : mod.default;
   const wb = XLSX.utils.book_new();
 
-  buildCategorySheets(category, days, title).forEach((spec) => {
+  buildCategorySheets(category, days).forEach((spec) => {
     const ws = XLSX.utils.aoa_to_sheet(spec.aoa);
     ws['!merges'] = spec.merges;
     ws['!cols'] = spec.cols;
+
+    // Style every cell of the row (also the empty ones under a merge,
+    // so the yellow fill covers the whole width)
+    spec.styles.forEach(({ row, style }) => {
+      for (let c = 0; c < NCOLS; c++) {
+        const ref = XLSX.utils.encode_cell({ r: row, c });
+        if (!ws[ref]) ws[ref] = { t: 's', v: '' };
+        ws[ref].s = STYLE[style];
+      }
+    });
+    if (spec.styles.some((s) => s.style === 'session')) {
+      ws['!rows'] = spec.styles
+        .filter((s) => s.style === 'session')
+        .reduce((rows: any[], s) => {
+          rows[s.row] = { hpt: 22 };
+          return rows;
+        }, []);
+    }
+
     XLSX.utils.book_append_sheet(wb, ws, spec.name);
   });
 
