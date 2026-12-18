@@ -139,7 +139,6 @@ export default function CustomExportPage() {
     await downloadCategoryWorkbook(
       category,
       days,
-      `Year ${currentYear}`,
       `${CATEGORY_LABELS[category].toLowerCase()}_attendance_${loadedRange.from}_to_${loadedRange.to}`
     );
   };
@@ -228,7 +227,7 @@ export default function CustomExportPage() {
           {/* What you get */}
           <div className="bg-purple-500/10 border border-purple-400/20 rounded-3xl p-5 sm:p-6">
             <p className="text-sm text-purple-100/90">
-              One Excel file per category (OD, Lab, Scholarship). Inside each file: a <strong>Summary</strong> tab, then{' '}
+              One Excel file per category (OD, Lab, Scholarship). Inside each file:{' '}
               <strong>one tab per day</strong>. Each day tab lists that day&apos;s students <strong>session by session</strong>,
               with Name, Register Number, Department, Date and Session, sorted by department.
             </p>
